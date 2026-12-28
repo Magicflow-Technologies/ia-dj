@@ -1,0 +1,137 @@
+[
+  {
+    "id": "song-01",
+    "url": "https://www.youtube.com/watch?v=YXnjy5YlDwk",
+    "title": "Vivir Mi Vida",
+    "artist": "Marc Anthony",
+    "genre": "salsa",
+    "energy": 8,
+    "moment": "fiesta"
+  },
+  {
+    "id": "song-02",
+    "url": "https://music.youtube.com/watch?v=7KxkMLAZlzw&si=fiestaSalsa02",
+    "title": "Cali Pachanguero",
+    "artist": "Grupo Niche",
+    "genre": "salsa",
+    "energy": 8,
+    "moment": "fiesta"
+  },
+  {
+    "id": "song-03",
+    "url": "https://youtu.be/yW6lGqLw554?si=fiestaSalsa03",
+    "title": "La Rebelión",
+    "artist": "Joe Arroyo",
+    "genre": "salsa",
+    "energy": 7,
+    "moment": "calentamiento"
+  },
+  {
+    "id": "song-04",
+    "url": "https://www.youtube.com/watch?v=w_LWtxTDr44&list=RDw_LWtxTDr44",
+    "title": "Motor y Motivo",
+    "artist": "Grupo 5",
+    "genre": "cumbia",
+    "energy": 6,
+    "moment": "calentamiento"
+  },
+  {
+    "id": "song-05",
+    "url": "https://music.youtube.com/watch?v=le8V0wvGvzM",
+    "title": "El Cervecero",
+    "artist": "Armonía 10",
+    "genre": "cumbia",
+    "energy": 8,
+    "moment": "fiesta"
+  },
+  {
+    "id": "song-06",
+    "url": "https://www.youtube.com/watch?v=7zp1TbLFPp8&si=horaLoca06",
+    "title": "Danza Kuduro",
+    "artist": "Don Omar ft. Lucenzo",
+    "genre": "reggaeton",
+    "energy": 10,
+    "moment": "hora_loca"
+  },
+  {
+    "id": "song-07",
+    "url": "https://youtu.be/6BTjG-dhf5s",
+    "title": "Limbo",
+    "artist": "Daddy Yankee",
+    "genre": "reggaeton",
+    "energy": 9,
+    "moment": "fiesta"
+  },
+  {
+    "id": "song-08",
+    "url": "https://music.youtube.com/watch?v=wnJ6LuUFpMo&list=RDAMVMwnJ6LuUFpMo",
+    "title": "Mi Gente",
+    "artist": "J Balvin & Willy William",
+    "genre": "reggaeton",
+    "energy": 9,
+    "moment": "fiesta"
+  },
+  {
+    "id": "song-09",
+    "url": "https://www.youtube.com/watch?v=WPiEbYSF9kE",
+    "title": "Suavemente",
+    "artist": "Elvis Crespo",
+    "genre": "merengue",
+    "energy": 9,
+    "moment": "hora_loca"
+  },
+  {
+    "id": "song-10",
+    "url": "https://youtu.be/ejhJF__T9Bo?si=merengue10",
+    "title": "Las Avispas",
+    "artist": "Juan Luis Guerra 4.40",
+    "genre": "merengue",
+    "energy": 7,
+    "moment": "calentamiento"
+  },
+  {
+    "id": "song-11",
+    "url": "https://www.youtube.com/watch?v=kJQP7kiw5Fk",
+    "title": "Despacito",
+    "artist": "Luis Fonsi ft. Daddy Yankee",
+    "genre": "pop_latino",
+    "energy": 5,
+    "moment": "calentamiento"
+  },
+  {
+    "id": "song-12",
+    "url": "https://music.youtube.com/watch?v=-UV0QGLmYys&si=previa12",
+    "title": "La Bicicleta",
+    "artist": "Carlos Vives & Shakira",
+    "genre": "pop_latino",
+    "energy": 4,
+    "moment": "previa"
+  },
+  {
+    "id": "song-13",
+    "url": "https://youtu.be/kRt2sRyup6A",
+    "title": "La Camisa Negra",
+    "artist": "Juanes",
+    "genre": "pop_latino",
+    "energy": 3,
+    "moment": "cierre"
+  },
+  {
+    "id": "song-14",
+    "url": "https://www.youtube.com/watch?v=IibXYWSBpZw&list=PLrockEspanol",
+    "title": "De Música Ligera",
+    "artist": "Soda Stereo",
+    "genre": "rock_espanol",
+    "energy": 7,
+    "moment": "cierre"
+  },
+  {
+    "id": "song-15",
+    "url": "https://music.youtube.com/watch?v=kY1BNke8PPA",
+    "title": "El Tiburón",
+    "artist": "Proyecto Uno",
+    "genre": "hora_loca",
+    "energy": 10,
+    "moment": "hora_loca"
+  }
+]
