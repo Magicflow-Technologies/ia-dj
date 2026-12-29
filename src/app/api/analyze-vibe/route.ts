@@ -168,7 +168,8 @@ function normalizeActivity(
   if (dancingCount > 0) return "bailando";
   if (
     typeof value === "string" &&
-    (VALID_ACTIVITIES as readonly string[]).includes(value)
+    (VALID_ACTIVITIES as readonly string[]).includes(value) &&
+    value !== "bailando"
   ) {
     return value as PartyActivity;
   }
@@ -522,10 +523,15 @@ export async function POST(request: Request) {
               type: Type.INTEGER,
               description: "Cantidad total aproximada de personas visibles",
             },
+            dancingCouples: {
+              type: Type.INTEGER,
+              description:
+                "Cantidad de parejas juntas (hombre y mujer) claramente bailando; 0 si solo hay gente parada conversando o puros hombres de pie",
+            },
             dancingCount: {
               type: Type.INTEGER,
               description:
-                "Cantidad aproximada de personas bailando o moviéndose al ritmo (0 a peopleCount)",
+                "Cantidad aproximada de personas bailando realmente (0 si dancingCouples es 0)",
             },
             dancefloorFill: {
               type: Type.STRING,
@@ -586,6 +592,7 @@ export async function POST(request: Request) {
           },
           required: [
             "peopleCount",
+            "dancingCouples",
             "dancingCount",
             "dancefloorFill",
             "ageGroup",
@@ -662,7 +669,22 @@ export async function POST(request: Request) {
     }
 
     const peopleCount = clampInt(parsed.peopleCount, 0, 200, 0);
-    const dancingCount = clampInt(parsed.dancingCount, 0, peopleCount, 0);
+    const dancingCouples = clampInt(
+      parsed.dancingCouples,
+      0,
+      Math.floor(peopleCount / 2),
+      0
+    );
+    // Regla estricta: debe haber mínimo 1 pareja junta bailando; si no, nadie está bailando
+    const dancingCount =
+      dancingCouples === 0
+        ? 0
+        : clampInt(
+            parsed.dancingCount,
+            Math.min(peopleCount, dancingCouples * 2),
+            peopleCount,
+            Math.min(peopleCount, dancingCouples * 2)
+          );
     const dancefloorFill = normalizeDancefloorFill(
       parsed.dancefloorFill,
       peopleCount,
@@ -722,6 +744,7 @@ export async function POST(request: Request) {
 
     const analysis: VibeAnalysis = {
       peopleCount,
+      dancingCouples,
       dancingCount,
       dancefloorFill,
       ageGroup: normalizeAgeGroup(parsed.ageGroup, peopleCount),

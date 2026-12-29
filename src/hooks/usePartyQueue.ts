@@ -72,11 +72,6 @@ interface PendingLog {
   level: SystemLogLevel;
 }
 
-interface PickResult {
-  song: ResolvedSong | null;
-  didResetPlayed: boolean;
-}
-
 function formatLogTime(): string {
   const now = new Date();
   const hh = String(now.getHours()).padStart(2, "0");
@@ -249,66 +244,43 @@ function selectNextSong(
   targetEnergy: number,
   previousSong: ResolvedSong | null,
   preferredGenres: Genre[] = []
-): PickResult {
+): ResolvedSong | null {
   const failedSet = new Set(failedIds);
   const allowedSet = new Set(allowedGenres);
   const playedSet = new Set(playedIds);
+  const playedYoutubeSet = new Set(
+    catalog
+      .filter((song) => playedSet.has(song.id))
+      .map((song) => song.youtubeId)
+  );
   const preferredSet = new Set(
     preferredGenres.filter((g) => allowedSet.has(g))
   );
 
-  const validByGenreAndNotFailed = catalog.filter(
+  // Regla estricta anti-repetición: NUNCA volver a elegir una canción ya reproducida en esta sesión
+  const unplayed = catalog.filter(
     (song) =>
       allowedSet.has(song.genre) &&
       !failedSet.has(song.id) &&
-      !excludeIds.has(song.id)
+      !excludeIds.has(song.id) &&
+      !playedSet.has(song.id) &&
+      !playedYoutubeSet.has(song.youtubeId)
   );
 
-  if (validByGenreAndNotFailed.length === 0) {
-    return {
-      song: null,
-      didResetPlayed: false,
-    };
+  if (unplayed.length === 0) {
+    return null;
   }
 
-  const unplayed = validByGenreAndNotFailed.filter(
-    (song) => !playedSet.has(song.id)
-  );
-
-  if (unplayed.length > 0) {
-    if (preferredSet.size > 0) {
-      const unplayedPreferred = unplayed.filter((song) =>
-        preferredSet.has(song.genre)
-      );
-      if (unplayedPreferred.length > 0) {
-        return {
-          song: pickBestCandidate(unplayedPreferred, targetEnergy, previousSong),
-          didResetPlayed: false,
-        };
-      }
+  if (preferredSet.size > 0) {
+    const unplayedPreferred = unplayed.filter((song) =>
+      preferredSet.has(song.genre)
+    );
+    if (unplayedPreferred.length > 0) {
+      return pickBestCandidate(unplayedPreferred, targetEnergy, previousSong);
     }
-
-    return {
-      song: pickBestCandidate(unplayed, targetEnergy, previousSong),
-      didResetPlayed: false,
-    };
   }
 
-  const poolAfterReset =
-    preferredSet.size > 0
-      ? validByGenreAndNotFailed.filter((song) => preferredSet.has(song.genre))
-      : validByGenreAndNotFailed;
-
-  const pickedAfterReset = pickBestCandidate(
-    poolAfterReset.length > 0 ? poolAfterReset : validByGenreAndNotFailed,
-    targetEnergy,
-    previousSong
-  );
-
-  return {
-    song: pickedAfterReset,
-    didResetPlayed: true,
-  };
+  return pickBestCandidate(unplayed, targetEnergy, previousSong);
 }
 
 function fillQueueToMinimum(
@@ -321,10 +293,24 @@ function fillQueueToMinimum(
   targetEnergy: number,
   extraExcludeIds: string[] = [],
   preferredGenres: Genre[] = []
-): { queue: ResolvedSong[]; playedIds: string[]; didResetPlayed: boolean } {
-  const nextQueue = [...existingQueue];
-  let workingPlayedIds = [...playedIds];
-  let didResetPlayed = false;
+): ResolvedSong[] {
+  const playedSet = new Set(playedIds);
+  const failedSet = new Set(failedIds);
+  const extraExcludeSet = new Set(extraExcludeIds);
+  const playedYoutubeSet = new Set(
+    catalog
+      .filter((song) => playedSet.has(song.id))
+      .map((song) => song.youtubeId)
+  );
+
+  const nextQueue = existingQueue.filter(
+    (song) =>
+      song.id !== currentSong?.id &&
+      !playedSet.has(song.id) &&
+      !playedYoutubeSet.has(song.youtubeId) &&
+      !failedSet.has(song.id) &&
+      !extraExcludeSet.has(song.id)
+  );
 
   const excludeIds = new Set<string>(extraExcludeIds);
   if (currentSong) excludeIds.add(currentSong.id);
@@ -338,10 +324,10 @@ function fillQueueToMinimum(
     const referenceSong =
       nextQueue.length > 0 ? nextQueue[nextQueue.length - 1] : currentSong;
 
-    const result = selectNextSong(
+    const pickedSong = selectNextSong(
       catalog,
       excludeIds,
-      workingPlayedIds,
+      playedIds,
       failedIds,
       allowedGenres,
       targetEnergy,
@@ -349,24 +335,15 @@ function fillQueueToMinimum(
       preferredGenres
     );
 
-    if (result.didResetPlayed) {
-      didResetPlayed = true;
-      workingPlayedIds = currentSong ? [currentSong.id] : [];
-    }
-
-    if (!result.song) {
+    if (!pickedSong) {
       break;
     }
 
-    nextQueue.push(result.song);
-    excludeIds.add(result.song.id);
+    nextQueue.push(pickedSong);
+    excludeIds.add(pickedSong.id);
   }
 
-  return {
-    queue: nextQueue,
-    playedIds: workingPlayedIds,
-    didResetPlayed,
-  };
+  return nextQueue;
 }
 
 function createInitialQueueState(
@@ -374,7 +351,7 @@ function createInitialQueueState(
   initialGenres: Genre[] = [...ALL_GENRES],
   catalog: ResolvedSong[] = BASE_SONGS_CATALOG
 ): QueueState {
-  const firstPick = selectNextSong(
+  const currentSong = selectNextSong(
     catalog,
     new Set(),
     [],
@@ -384,10 +361,9 @@ function createInitialQueueState(
     null
   );
 
-  const currentSong = firstPick.song;
   const playedIds = currentSong ? [currentSong.id] : [];
 
-  const filled = fillQueueToMinimum(
+  const queue = fillQueueToMinimum(
     catalog,
     currentSong,
     [],
@@ -400,8 +376,8 @@ function createInitialQueueState(
   return {
     catalog,
     currentSong,
-    queue: filled.queue,
-    playedIds: filled.playedIds,
+    queue,
+    playedIds,
     failedIds: [],
     targetEnergy: initialEnergy,
     allowedGenres: initialGenres,
@@ -541,7 +517,7 @@ export function usePartyQueue() {
           nextQueue = [newSong, ...nextQueue.filter((s) => s.id !== newSong.id)];
         }
 
-        const filled = fillQueueToMinimum(
+        const filledQueue = fillQueueToMinimum(
           nextCatalog,
           nextCurrent,
           nextQueue,
@@ -567,8 +543,8 @@ export function usePartyQueue() {
           catalog: nextCatalog,
           currentSong: nextCurrent,
           allowedGenres: nextAllowedGenres,
-          queue: filled.queue,
-          playedIds: filled.playedIds,
+          queue: filledQueue,
+          playedIds: nextPlayedIds,
           ...logUpdate,
         };
       });
@@ -639,11 +615,27 @@ export function usePartyQueue() {
           s.id === songId ? updated : s
         );
 
-        // Si estaba marcada como fallida y cambiaron la URL, la rehabilitamos
-        const nextFailedIds =
-          existing.youtubeId !== youtubeId
-            ? prev.failedIds.filter((id) => id !== songId)
-            : prev.failedIds;
+        // Si cambiaron la URL por una canción distinta, la rehabilitamos (y si no está sonando, la habilitamos como pista nueva)
+        const urlChanged = existing.youtubeId !== youtubeId;
+        const nextFailedIds = urlChanged
+          ? prev.failedIds.filter((id) => id !== songId)
+          : prev.failedIds;
+        const nextPlayedIds =
+          urlChanged && prev.currentSong?.id !== songId
+            ? prev.playedIds.filter((id) => id !== songId)
+            : prev.playedIds;
+
+        const filledQueue = fillQueueToMinimum(
+          nextCatalog,
+          nextCurrent,
+          nextQueue,
+          nextPlayedIds,
+          nextFailedIds,
+          prev.allowedGenres,
+          prev.targetEnergy,
+          [],
+          prev.aiPreferredGenres
+        );
 
         const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
           {
@@ -656,7 +648,8 @@ export function usePartyQueue() {
           ...prev,
           catalog: nextCatalog,
           currentSong: nextCurrent,
-          queue: nextQueue,
+          queue: filledQueue,
+          playedIds: nextPlayedIds,
           failedIds: nextFailedIds,
           ...logUpdate,
         };
@@ -688,31 +681,41 @@ export function usePartyQueue() {
       const nextCatalog = prev.catalog.filter((s) => s.id !== songId);
       saveCatalogToStorage(nextCatalog);
 
-      const cleanedQueue = prev.queue.filter((s) => s.id !== songId);
+      const nextFailedIds = prev.failedIds.filter((id) => id !== songId);
+      let nextPlayedIds = prev.playedIds.filter((id) => id !== songId);
+      const playedSet = new Set(nextPlayedIds);
+
+      const cleanedQueue = prev.queue.filter(
+        (s) => s.id !== songId && !playedSet.has(s.id)
+      );
       let nextCurrent =
         prev.currentSong?.id === songId
           ? cleanedQueue.shift() ?? null
           : prev.currentSong;
 
       if (!nextCurrent) {
-        const fallback = selectNextSong(
+        nextCurrent = selectNextSong(
           nextCatalog,
           new Set(),
-          [],
-          prev.failedIds.filter((id) => id !== songId),
+          nextPlayedIds,
+          nextFailedIds,
           prev.allowedGenres,
           prev.targetEnergy,
-          null
+          null,
+          prev.aiPreferredGenres
         );
-        nextCurrent = fallback.song ?? nextCatalog[0] ?? null;
       }
 
-      const filled = fillQueueToMinimum(
+      if (nextCurrent && !nextPlayedIds.includes(nextCurrent.id)) {
+        nextPlayedIds = [...nextPlayedIds, nextCurrent.id];
+      }
+
+      const filledQueue = fillQueueToMinimum(
         nextCatalog,
         nextCurrent,
         cleanedQueue,
-        prev.playedIds.filter((id) => id !== songId),
-        prev.failedIds.filter((id) => id !== songId),
+        nextPlayedIds,
+        nextFailedIds,
         prev.allowedGenres,
         prev.targetEnergy,
         [],
@@ -730,9 +733,9 @@ export function usePartyQueue() {
         ...prev,
         catalog: nextCatalog,
         currentSong: nextCurrent,
-        queue: filled.queue,
-        playedIds: filled.playedIds,
-        failedIds: prev.failedIds.filter((id) => id !== songId),
+        queue: filledQueue,
+        playedIds: nextPlayedIds,
+        failedIds: nextFailedIds,
         ...logUpdate,
       };
     });
@@ -742,6 +745,22 @@ export function usePartyQueue() {
     setState((prev) => {
       const target = prev.catalog.find((s) => s.id === songId);
       if (!target) return prev;
+
+      if (
+        prev.currentSong?.id === songId ||
+        prev.playedIds.includes(songId)
+      ) {
+        const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+          {
+            message: `No se puede repetir: "${target.title}" ya sonó en esta fiesta (reinicia la sesión para volver a usarla).`,
+            level: "warning",
+          },
+        ]);
+        return {
+          ...prev,
+          ...logUpdate,
+        };
+      }
 
       const nextAllowedGenres = prev.allowedGenres.includes(target.genre)
         ? prev.allowedGenres
@@ -792,15 +811,21 @@ export function usePartyQueue() {
   const nextSong = useCallback((reason: "ended" | "manual" = "manual") => {
     setState((prev) => {
       const pendingLogs: PendingLog[] = [];
-      let nextCurrent: ResolvedSong | null = null;
-      const remainingQueue = [...prev.queue];
       let nextPlayedIds = [...prev.playedIds];
-      let cycleReset = false;
+      if (prev.currentSong && !nextPlayedIds.includes(prev.currentSong.id)) {
+        nextPlayedIds = [...nextPlayedIds, prev.currentSong.id];
+      }
 
-      if (remainingQueue.length > 0) {
-        nextCurrent = remainingQueue.shift() ?? null;
-      } else {
-        const fallbackPick = selectNextSong(
+      const playedSet = new Set(nextPlayedIds);
+      const failedSet = new Set(prev.failedIds);
+      const remainingQueue = prev.queue.filter(
+        (song) => !playedSet.has(song.id) && !failedSet.has(song.id)
+      );
+
+      let nextCurrent: ResolvedSong | null = remainingQueue.shift() ?? null;
+
+      if (!nextCurrent) {
+        nextCurrent = selectNextSong(
           prev.catalog,
           new Set(prev.currentSong ? [prev.currentSong.id] : []),
           nextPlayedIds,
@@ -810,18 +835,13 @@ export function usePartyQueue() {
           prev.currentSong,
           prev.aiPreferredGenres
         );
-        if (fallbackPick.didResetPlayed) {
-          cycleReset = true;
-          nextPlayedIds = [];
-        }
-        nextCurrent = fallbackPick.song;
       }
 
       if (nextCurrent && !nextPlayedIds.includes(nextCurrent.id)) {
         nextPlayedIds = [...nextPlayedIds, nextCurrent.id];
       }
 
-      const filled = fillQueueToMinimum(
+      const filledQueue = fillQueueToMinimum(
         prev.catalog,
         nextCurrent,
         remainingQueue,
@@ -832,14 +852,6 @@ export function usePartyQueue() {
         [],
         prev.aiPreferredGenres
       );
-
-      if (cycleReset || filled.didResetPlayed) {
-        pendingLogs.push({
-          message:
-            "Catálogo completado: reiniciando historial de canciones reproducidas.",
-          level: "info",
-        });
-      }
 
       if (nextCurrent) {
         pendingLogs.push({
@@ -852,7 +864,7 @@ export function usePartyQueue() {
       } else {
         pendingLogs.push({
           message:
-            "No hay canciones disponibles con los géneros activos actuales.",
+            "Repertorio completado sin repetir canciones. Agrega nuevas URLs, activa más géneros o reinicia la sesión.",
           level: "warning",
         });
       }
@@ -862,8 +874,8 @@ export function usePartyQueue() {
       return {
         ...prev,
         currentSong: nextCurrent,
-        queue: filled.queue,
-        playedIds: filled.playedIds,
+        queue: filledQueue,
+        playedIds: nextPlayedIds,
         ...logUpdate,
       };
     });
@@ -891,27 +903,29 @@ export function usePartyQueue() {
           level: "error",
         });
 
+        let nextPlayedIds = [...prev.playedIds];
+        const playedSet = new Set(nextPlayedIds);
+
         const cleanedQueue = prev.queue.filter(
-          (song) => song.id !== failedSongId && song.youtubeId !== youtubeId
+          (song) =>
+            song.id !== failedSongId &&
+            song.youtubeId !== youtubeId &&
+            !playedSet.has(song.id)
         );
 
         let nextCurrent = cleanedQueue.shift() ?? null;
-        let nextPlayedIds = [...prev.playedIds];
 
         if (!nextCurrent) {
-          const pick = selectNextSong(
+          nextCurrent = selectNextSong(
             prev.catalog,
             new Set(),
             nextPlayedIds,
             nextFailedIds,
             prev.allowedGenres,
             prev.targetEnergy,
-            null
+            null,
+            prev.aiPreferredGenres
           );
-          if (pick.didResetPlayed) {
-            nextPlayedIds = [];
-          }
-          nextCurrent = pick.song;
         }
 
         if (nextCurrent) {
@@ -925,12 +939,12 @@ export function usePartyQueue() {
         } else {
           pendingLogs.push({
             message:
-              "Todos los videos de los géneros activos fallaron en esta sesión.",
+              "No quedan videos nuevos disponibles sin repetir en los géneros activos.",
             level: "error",
           });
         }
 
-        const filled = fillQueueToMinimum(
+        const filledQueue = fillQueueToMinimum(
           prev.catalog,
           nextCurrent,
           cleanedQueue,
@@ -947,8 +961,8 @@ export function usePartyQueue() {
         return {
           ...prev,
           currentSong: nextCurrent,
-          queue: filled.queue,
-          playedIds: filled.playedIds,
+          queue: filledQueue,
+          playedIds: nextPlayedIds,
           failedIds: nextFailedIds,
           ...logUpdate,
         };
@@ -963,7 +977,7 @@ export function usePartyQueue() {
     setState((prev) => {
       if (prev.targetEnergy === clamped) return prev;
 
-      const filled = fillQueueToMinimum(
+      const filledQueue = fillQueueToMinimum(
         prev.catalog,
         prev.currentSong,
         [],
@@ -984,8 +998,7 @@ export function usePartyQueue() {
         ...prev,
         targetEnergy: clamped,
         aiPreferredGenres: [],
-        queue: filled.queue,
-        playedIds: filled.playedIds,
+        queue: filledQueue,
         ...logUpdate,
       };
     });
@@ -1020,7 +1033,7 @@ export function usePartyQueue() {
       let nextPlayedIds = [...prev.playedIds];
 
       if (!nextCurrent) {
-        const pick = selectNextSong(
+        nextCurrent = selectNextSong(
           prev.catalog,
           new Set(),
           nextPlayedIds,
@@ -1029,7 +1042,6 @@ export function usePartyQueue() {
           prev.targetEnergy,
           null
         );
-        nextCurrent = pick.song;
         if (nextCurrent && !nextPlayedIds.includes(nextCurrent.id)) {
           nextPlayedIds = [...nextPlayedIds, nextCurrent.id];
         }
@@ -1039,7 +1051,7 @@ export function usePartyQueue() {
         nextAllowedGenres.includes(g)
       );
 
-      const filled = fillQueueToMinimum(
+      const filledQueue = fillQueueToMinimum(
         prev.catalog,
         nextCurrent,
         filteredQueue,
@@ -1065,8 +1077,8 @@ export function usePartyQueue() {
         currentSong: nextCurrent,
         allowedGenres: nextAllowedGenres,
         aiPreferredGenres: nextAiPreferredGenres,
-        queue: filled.queue,
-        playedIds: filled.playedIds,
+        queue: filledQueue,
+        playedIds: nextPlayedIds,
         ...logUpdate,
       };
     });
@@ -1079,7 +1091,7 @@ export function usePartyQueue() {
 
       const remaining = prev.queue.filter((song) => song.id !== songId);
 
-      const filled = fillQueueToMinimum(
+      const filledQueue = fillQueueToMinimum(
         prev.catalog,
         prev.currentSong,
         remaining,
@@ -1100,8 +1112,7 @@ export function usePartyQueue() {
 
       return {
         ...prev,
-        queue: filled.queue,
-        playedIds: filled.playedIds,
+        queue: filledQueue,
         ...logUpdate,
       };
     });
@@ -1117,7 +1128,7 @@ export function usePartyQueue() {
         ? prev.playedIds
         : [...prev.playedIds, target.id];
 
-      const filled = fillQueueToMinimum(
+      const filledQueue = fillQueueToMinimum(
         prev.catalog,
         target,
         remaining,
@@ -1139,8 +1150,8 @@ export function usePartyQueue() {
       return {
         ...prev,
         currentSong: target,
-        queue: filled.queue,
-        playedIds: filled.playedIds,
+        queue: filledQueue,
+        playedIds: nextPlayedIds,
         ...logUpdate,
       };
     });
@@ -1242,7 +1253,7 @@ export function usePartyQueue() {
         (g): g is Genre => prev.allowedGenres.includes(g as Genre)
       );
 
-      const filled = fillQueueToMinimum(
+      const filledQueue = fillQueueToMinimum(
         prev.catalog,
         prev.currentSong,
         [],
@@ -1259,9 +1270,11 @@ export function usePartyQueue() {
           ? validRecommended.map((g) => GENRE_LABELS[g]).join(", ")
           : "Todos los activos";
 
-      const nextTrack = filled.queue[0];
+      const nextTrack = filledQueue[0];
       const strategyLabel =
-        analysis.queueStrategy === "rescue_next"
+        filledQueue.length === 0
+          ? "Regla anti-repetición: no quedan canciones nuevas por encolar en los géneros activos."
+          : analysis.queueStrategy === "rescue_next"
           ? `Cola de rescate lista (sin cortar tema actual) -> Próxima: ${
               nextTrack
                 ? `${nextTrack.title} (${GENRE_LABELS[nextTrack.genre]})`
@@ -1272,7 +1285,7 @@ export function usePartyQueue() {
       const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
         {
           message: strategyLabel,
-          level: "success",
+          level: filledQueue.length === 0 ? "warning" : "success",
         },
       ]);
 
@@ -1280,8 +1293,7 @@ export function usePartyQueue() {
         ...prev,
         targetEnergy: nextEnergy,
         aiPreferredGenres: validRecommended,
-        queue: filled.queue,
-        playedIds: filled.playedIds,
+        queue: filledQueue,
         ...logUpdate,
       };
     });
@@ -1307,36 +1319,49 @@ export function usePartyQueue() {
         ? prev.allowedGenres.filter((g) => g !== currentGenre)
         : prev.allowedGenres;
 
-      const targetGenresForSkip =
-        differentRecommended.length > 0
-          ? differentRecommended
-          : otherAllowedGenres.length > 0
-          ? otherAllowedGenres
-          : prev.allowedGenres;
-
       const excludeSet = new Set<string>(
         prev.currentSong ? [prev.currentSong.id] : []
       );
 
       let nextPlayedIds = [...prev.playedIds];
-      const pick = selectNextSong(
-        prev.catalog,
-        excludeSet,
-        nextPlayedIds,
-        prev.failedIds,
-        targetGenresForSkip,
-        nextEnergy,
-        prev.currentSong,
-        differentRecommended
-      );
-
-      if (pick.didResetPlayed) {
-        nextPlayedIds = [];
+      if (prev.currentSong && !nextPlayedIds.includes(prev.currentSong.id)) {
+        nextPlayedIds = [...nextPlayedIds, prev.currentSong.id];
       }
 
-      let nextCurrent = pick.song;
-      if (!nextCurrent) {
-        const fallbackPick = selectNextSong(
+      // Búsqueda en cascada estrictamente SIN REPETIR canciones ya sonadas:
+      // 1) Géneros recomendados distintos al actual
+      // 2) Cualquier otro género activo distinto al actual
+      // 3) Cualquier género activo (aún sin repetir)
+      let pickedNext: ResolvedSong | null = null;
+
+      if (differentRecommended.length > 0) {
+        pickedNext = selectNextSong(
+          prev.catalog,
+          excludeSet,
+          nextPlayedIds,
+          prev.failedIds,
+          differentRecommended,
+          nextEnergy,
+          prev.currentSong,
+          differentRecommended
+        );
+      }
+
+      if (!pickedNext && otherAllowedGenres.length > 0) {
+        pickedNext = selectNextSong(
+          prev.catalog,
+          excludeSet,
+          nextPlayedIds,
+          prev.failedIds,
+          otherAllowedGenres,
+          nextEnergy,
+          prev.currentSong,
+          differentRecommended
+        );
+      }
+
+      if (!pickedNext) {
+        pickedNext = selectNextSong(
           prev.catalog,
           excludeSet,
           nextPlayedIds,
@@ -1346,22 +1371,37 @@ export function usePartyQueue() {
           prev.currentSong,
           validRecommended
         );
-        if (fallbackPick.didResetPlayed) {
-          nextPlayedIds = [];
-        }
-        nextCurrent = fallbackPick.song ?? prev.currentSong;
-      }
-
-      if (nextCurrent && !nextPlayedIds.includes(nextCurrent.id)) {
-        nextPlayedIds = [...nextPlayedIds, nextCurrent.id];
       }
 
       const preferredForQueue =
         differentRecommended.length > 0 ? differentRecommended : validRecommended;
 
-      const filled = fillQueueToMinimum(
+      // Si ya sonaron TODAS las canciones de los géneros activos, nunca repetimos ninguna
+      if (!pickedNext) {
+        const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+          {
+            message:
+              "Regla anti-repetición: no quedan canciones sin reproducir para cambiar de ritmo. Agrega nuevas URLs o activa más géneros.",
+            level: "warning",
+          },
+        ]);
+        return {
+          ...prev,
+          targetEnergy: nextEnergy,
+          aiPreferredGenres: preferredForQueue,
+          queue: [],
+          playedIds: nextPlayedIds,
+          ...logUpdate,
+        };
+      }
+
+      if (!nextPlayedIds.includes(pickedNext.id)) {
+        nextPlayedIds = [...nextPlayedIds, pickedNext.id];
+      }
+
+      const filledQueue = fillQueueToMinimum(
         prev.catalog,
-        nextCurrent,
+        pickedNext,
         [],
         nextPlayedIds,
         prev.failedIds,
@@ -1371,23 +1411,20 @@ export function usePartyQueue() {
         preferredForQueue
       );
 
-      const pendingLogs: PendingLog[] = [];
-      if (nextCurrent) {
-        pendingLogs.push({
-          message: `DJ cambió de ritmo -> ${nextCurrent.title} — ${nextCurrent.artist} (${GENRE_LABELS[nextCurrent.genre]}, E${nextCurrent.energy})`,
+      const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+        {
+          message: `DJ cambió de ritmo -> ${pickedNext.title} — ${pickedNext.artist} (${GENRE_LABELS[pickedNext.genre]}, E${pickedNext.energy})`,
           level: "warning",
-        });
-      }
-
-      const logUpdate = appendLogEntries(prev.logs, prev.logSeq, pendingLogs);
+        },
+      ]);
 
       return {
         ...prev,
-        currentSong: nextCurrent,
+        currentSong: pickedNext,
         targetEnergy: nextEnergy,
         aiPreferredGenres: preferredForQueue,
-        queue: filled.queue,
-        playedIds: filled.playedIds,
+        queue: filledQueue,
+        playedIds: nextPlayedIds,
         ...logUpdate,
       };
     });
@@ -1446,12 +1483,25 @@ export function usePartyQueue() {
       .sort((a, b) => b.score - a.score);
   }, [state.genreMemory]);
 
+  const remainingUnplayedCount = useMemo(() => {
+    const allowedSet = new Set(state.allowedGenres);
+    const playedSet = new Set(state.playedIds);
+    const failedSet = new Set(state.failedIds);
+    return state.catalog.filter(
+      (song) =>
+        allowedSet.has(song.genre) &&
+        !playedSet.has(song.id) &&
+        !failedSet.has(song.id)
+    ).length;
+  }, [state.catalog, state.allowedGenres, state.playedIds, state.failedIds]);
+
   return {
     catalog: state.catalog,
     currentSong: state.currentSong,
     queue: state.queue,
     playedIds: state.playedIds,
     failedIds: state.failedIds,
+    remainingUnplayedCount,
     targetEnergy: state.targetEnergy,
     allowedGenres: state.allowedGenres,
     aiPreferredGenres: state.aiPreferredGenres,

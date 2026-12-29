@@ -81,6 +81,7 @@ export interface GenrePerformanceStat {
 
 export interface VibeAnalysis {
   peopleCount: number;
+  dancingCouples: number; // mínimo 1 pareja junta bailando para considerar baile real
   dancingCount: number;
   dancefloorFill: DancefloorFill;
   ageGroup: AgeGroup;

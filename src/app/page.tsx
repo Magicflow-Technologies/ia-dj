@@ -166,6 +166,7 @@ export default function HomePage() {
     queue,
     playedIds,
     failedIds,
+    remainingUnplayedCount,
     targetEnergy,
     allowedGenres,
     aiPreferredGenres,
@@ -595,8 +596,8 @@ export default function HomePage() {
         : "normal";
     setTransitionHint(hint);
     nextSong("manual");
-    setIsPlaying(true);
-  }, [queue, nextSong]);
+    setIsPlaying(Boolean(nextCandidate) || remainingUnplayedCount > 0);
+  }, [queue, remainingUnplayedCount, nextSong]);
 
   const handleTrackEnded = useCallback(() => {
     const nextCandidate = queue[0];
@@ -606,8 +607,8 @@ export default function HomePage() {
         : "normal";
     setTransitionHint(hint);
     nextSong("ended");
-    setIsPlaying(true);
-  }, [queue, nextSong]);
+    setIsPlaying(Boolean(nextCandidate) || remainingUnplayedCount > 0);
+  }, [queue, remainingUnplayedCount, nextSong]);
 
   const handlePlayNowFromQueue = useCallback(
     (songId: string) => {
@@ -769,7 +770,7 @@ export default function HomePage() {
             : "Gemini 3.5 Flash Lite";
 
         addLog(
-          `${prefix} [${CHECK_STAGE_LABELS[stageToSend]}]: ${analysis.dancingCount}/${analysis.peopleCount} bailando (${DANCEFLOOR_FILL_LABELS[analysis.dancefloorFill]}) • E${analysis.detectedEnergy}→E${analysis.recommendedEnergy} • ${recGenresText}`,
+          `${prefix} [${CHECK_STAGE_LABELS[stageToSend]}]: ${analysis.dancingCouples} pareja(s) • ${analysis.dancingCount}/${analysis.peopleCount} bailando (${DANCEFLOOR_FILL_LABELS[analysis.dancefloorFill]}) • E${analysis.detectedEnergy}→E${analysis.recommendedEnergy} • ${recGenresText}`,
           "info"
         );
 
@@ -1168,12 +1169,31 @@ export default function HomePage() {
               <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-6 text-center">
                 <Radio className="h-10 w-10 text-slate-500" />
                 <p className="text-base font-semibold text-white">
-                  No hay canciones disponibles
+                  Ya sonaron todas las canciones sin repetir
                 </p>
-                <p className="max-w-sm text-sm text-slate-400">
-                  Activa más géneros en el panel derecho o reinicia la sesión
-                  para volver a cargar la lista.
+                <p className="max-w-md text-sm text-slate-400">
+                  La regla anti-repetición evita volver a poner canciones que ya
+                  sonaron en esta fiesta. Agrega nuevas URLs, activa más géneros
+                  o reinicia la sesión si deseas comenzar de cero.
                 </p>
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("canciones")}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
+                  >
+                    <PlusCircle className="h-3.5 w-3.5" />
+                    <span>Agregar Canción por URL</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetSession}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-4 py-2 text-xs font-semibold text-slate-200 transition hover:border-emerald-500/50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Reiniciar sesión</span>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1720,7 +1740,13 @@ export default function HomePage() {
                           </span>
                         </p>
                         <p className="truncate text-[11px] text-emerald-300/90 font-medium">
-                          {DANCEFLOOR_FILL_LABELS[lastVibe.dancefloorFill]}
+                          {lastVibe.dancingCouples > 0
+                            ? `${lastVibe.dancingCouples} ${
+                                lastVibe.dancingCouples === 1
+                                  ? "pareja"
+                                  : "parejas"
+                              } • ${DANCEFLOOR_FILL_LABELS[lastVibe.dancefloorFill]}`
+                            : "Sin parejas bailando"}
                         </p>
                       </div>
 
@@ -2085,13 +2111,35 @@ export default function HomePage() {
                 </h3>
               </div>
               <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-semibold text-slate-300 tabular-nums">
-                {queue.length} en espera
+                {queue.length} en espera • {remainingUnplayedCount} nuevas
               </span>
             </div>
 
             {queue.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 p-4 text-center text-xs text-slate-400">
-                No hay más pistas elegibles con los filtros actuales.
+              <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 p-4 text-center space-y-2.5">
+                <p className="text-xs text-slate-300 font-medium">
+                  No quedan canciones sin repetir en los géneros activos.
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Ninguna canción se repite durante la fiesta. Agrega más URLs,
+                  activa otros géneros o reinicia la sesión.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("canciones")}
+                    className="rounded-lg bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 transition hover:bg-emerald-500/25"
+                  >
+                    + Agregar URLs
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetSession}
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:text-white"
+                  >
+                    Reiniciar sesión
+                  </button>
+                </div>
               </div>
             ) : (
               <ul className="space-y-2.5">
@@ -2550,6 +2598,8 @@ export default function HomePage() {
                 {filteredCatalog.map((song, idx) => {
                   const isEditing = editingSongId === song.id;
                   const isCurrentlyPlaying = currentSong?.id === song.id;
+                  const hasAlreadyPlayed =
+                    !isCurrentlyPlaying && playedIds.includes(song.id);
 
                   return (
                     <li
@@ -2706,6 +2756,14 @@ export default function HomePage() {
                                   Sonando
                                 </span>
                               )}
+                              {hasAlreadyPlayed && (
+                                <span
+                                  title="Ya sonó en esta fiesta (no se repetirá hasta reiniciar sesión)"
+                                  className="rounded-full bg-slate-800/90 border border-slate-700 px-2 py-0.5 text-[10px] font-semibold text-slate-400"
+                                >
+                                  Ya sonó
+                                </span>
+                              )}
                               <span
                                 className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                                   song.isCustom
@@ -2744,11 +2802,22 @@ export default function HomePage() {
                             <button
                               type="button"
                               onClick={() => queueSongNext(song.id)}
-                              title="Poner como siguiente en cola"
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
+                              disabled={isCurrentlyPlaying || hasAlreadyPlayed}
+                              title={
+                                isCurrentlyPlaying
+                                  ? "Esta canción está sonando ahora"
+                                  : hasAlreadyPlayed
+                                  ? "Ya sonó en esta fiesta (regla sin repetición)"
+                                  : "Poner como siguiente en cola"
+                              }
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                                isCurrentlyPlaying || hasAlreadyPlayed
+                                  ? "cursor-not-allowed border-slate-800 bg-slate-950/60 text-slate-600"
+                                  : "border-slate-700 bg-slate-900 text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                              }`}
                             >
                               <Play className="h-3 w-3 fill-current" />
-                              <span>Siguiente</span>
+                              <span>{hasAlreadyPlayed ? "Ya sonó" : "Siguiente"}</span>
                             </button>
                             <button
                               type="button"

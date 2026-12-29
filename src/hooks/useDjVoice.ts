@@ -368,10 +368,11 @@ export function useDjVoice({
           return true;
         }
 
-        // Modo Gemini Flash Lite TTS: sintetizar audio PRIMERO antes de bajar la música
+        // Modo Gemini TTS (con rotación automática de modelos): sintetizar PRIMERO antes de bajar la música
         setIsLoadingAudio(true);
         let audioBuffer: ArrayBuffer | null = null;
         let mimeType = "audio/wav";
+        let usedModel = "gemini-tts";
 
         try {
           const controller = new AbortController();
@@ -396,19 +397,28 @@ export function useDjVoice({
           fetchAbortRef.current = null;
 
           if (!res.ok) {
-            throw new Error(`HTTP ${res.status}`);
+            let errDetail = `HTTP ${res.status}`;
+            try {
+              const errJson = (await res.json()) as { error?: string };
+              if (errJson.error) errDetail = errJson.error;
+            } catch {
+              // Ignorar si no es JSON
+            }
+            throw new Error(errDetail);
           }
 
           mimeType = res.headers.get("Content-Type") || "audio/wav";
+          usedModel = res.headers.get("X-TTS-Model") || "gemini-tts";
           audioBuffer = await res.arrayBuffer();
         } catch (err) {
           if (speakTokenRef.current !== token) return false;
+          const detail = err instanceof Error ? err.message : "error de red";
           console.warn(
             "[useDjVoice] Falló Gemini TTS, usando respaldo del navegador:",
-            err
+            detail
           );
           onLogRef.current(
-            "Gemini TTS no respondió; usando voz gratuita del navegador como respaldo.",
+            `Gemini TTS: ${detail} — Usando voz del navegador como respaldo.`,
             "warning"
           );
         }
@@ -427,7 +437,7 @@ export function useDjVoice({
         if (audioBuffer && audioBuffer.byteLength > 200) {
           setLastEngineUsed("gemini_tts");
           onLogRef.current(
-            `Locutor Peruano al aire (${voiceIdRef.current}): "${cleanText}"`,
+            `Locutor Peruano al aire (${voiceIdRef.current} • ${usedModel}): "${cleanText}"`,
             "success"
           );
           await playAudioBuffer(audioBuffer, mimeType, token);
