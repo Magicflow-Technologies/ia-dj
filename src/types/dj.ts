@@ -1,11 +1,16 @@
 export type Genre =
   | "cumbia"
+  | "chicha"
   | "salsa"
   | "reggaeton"
   | "merengue"
   | "pop_latino"
   | "rock_espanol"
-  | "hora_loca";
+  | "hora_loca"
+  | "carnavales"
+  | "santiagos"
+  | "techno"
+  | "pachanga";
 
 export type PartyMoment =
   | "previa"
@@ -22,10 +27,14 @@ export interface Song {
   genre: Genre;
   energy: number; // 1 a 10
   moment: PartyMoment;
+  startSeconds?: number;
+  endSeconds?: number;
 }
 
 export interface ResolvedSong extends Song {
   youtubeId: string;
+  startSeconds: number;
+  endSeconds?: number;
   isCustom?: boolean;
 }
 
@@ -97,10 +106,18 @@ export interface VibeAnalysis {
   timestamp: string;
 }
 
+export interface VoiceCaptureConfig {
+  capture1: boolean; // Foto 1/3
+  capture2: boolean; // Foto 2/3
+  capture3: boolean; // Foto 3/3 (Veredicto)
+}
+
 export interface AnalyzeVibeRequest {
   imageBase64: string;
   eventContext: string;
   announcerContext?: string;
+  recentDjComments?: string[];
+  generateDjComment?: boolean;
   currentSong: {
     title: string;
     artist: string;
@@ -108,6 +125,7 @@ export interface AnalyzeVibeRequest {
     energy: number;
   } | null;
   allowedGenres: string[];
+  unexploredGenres?: string[];
   previousAnalysis?: VibeAnalysis | null;
   captureHistory?: CaptureSnapshot[];
   sessionMemory?: GenrePerformanceStat[];
@@ -126,22 +144,32 @@ export interface SystemLogEntry {
 
 export const ALL_GENRES: readonly Genre[] = [
   "cumbia",
+  "chicha",
   "salsa",
   "reggaeton",
   "merengue",
   "pop_latino",
   "rock_espanol",
   "hora_loca",
+  "carnavales",
+  "santiagos",
+  "techno",
+  "pachanga",
 ] as const;
 
 export const GENRE_LABELS: Record<Genre, string> = {
   cumbia: "Cumbia",
+  chicha: "Chicha",
   salsa: "Salsa",
   reggaeton: "Reggaetón",
   merengue: "Merengue",
   pop_latino: "Pop Latino",
   rock_espanol: "Rock Español",
   hora_loca: "Hora Loca",
+  carnavales: "Carnavales",
+  santiagos: "Santiagos",
+  techno: "Techno",
+  pachanga: "Pachanga",
 };
 
 export const MOMENT_LABELS: Record<PartyMoment, string> = {

@@ -18,12 +18,60 @@ export type DjDirectorStage =
   | "DONE_FOR_SONG"
   | "SKIPPING_FADEOUT";
 
-// Cronograma exacto por canción (1 ciclo de 3 fotos por canción):
-// Foto 1/3: 0:15 (+15s) -> Foto 2/3: 1:00 (+45s) -> Foto 3/3: 2:00 (+60s)
-// Una vez tomadas las 3 capturas, NO vuelve a iniciar hasta que termine y empiece la siguiente canción.
-const CAPTURE_1_WAIT_SECONDS = 15;
-const CAPTURE_2_WAIT_SECONDS = 45;
-const CAPTURE_3_WAIT_SECONDS = 60;
+export interface CaptureSchedule {
+  capture1Sec: number; // segundo acumulado para Foto 1/3 (ej. 15 -> 0:15)
+  capture2Sec: number; // segundo acumulado para Foto 2/3 (ej. 60 -> 1:00)
+  capture3Sec: number; // segundo acumulado para Foto 3/3 Veredicto (ej. 120 -> 2:00)
+}
+
+export const DEFAULT_CAPTURE_SCHEDULE: CaptureSchedule = {
+  capture1Sec: 15,
+  capture2Sec: 60,
+  capture3Sec: 120,
+};
+
+export function normalizeCaptureSchedule(
+  raw?: Partial<CaptureSchedule> | null
+): CaptureSchedule {
+  const c1 = Math.max(
+    5,
+    Math.min(
+      300,
+      Math.round(
+        Number.isFinite(raw?.capture1Sec)
+          ? Number(raw?.capture1Sec)
+          : DEFAULT_CAPTURE_SCHEDULE.capture1Sec
+      )
+    )
+  );
+  const rawC2 = Number.isFinite(raw?.capture2Sec)
+    ? Math.round(Number(raw?.capture2Sec))
+    : DEFAULT_CAPTURE_SCHEDULE.capture2Sec;
+  const c2 = Math.max(c1 + 5, Math.min(480, rawC2));
+  const rawC3 = Number.isFinite(raw?.capture3Sec)
+    ? Math.round(Number(raw?.capture3Sec))
+    : DEFAULT_CAPTURE_SCHEDULE.capture3Sec;
+  const c3 = Math.max(c2 + 5, Math.min(600, rawC3));
+
+  return {
+    capture1Sec: c1,
+    capture2Sec: c2,
+    capture3Sec: c3,
+  };
+}
+
+export function formatScheduleMark(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatScheduleRange(schedule: CaptureSchedule): string {
+  return `${formatScheduleMark(schedule.capture1Sec)} → ${formatScheduleMark(
+    schedule.capture2Sec
+  )} → ${formatScheduleMark(schedule.capture3Sec)}`;
+}
 
 export interface TrackStartSignal {
   songId: string;
@@ -37,6 +85,7 @@ export interface UseDjDirectorOptions {
   isPlaying: boolean;
   autoDjEnabled: boolean;
   hasVisualSource: boolean;
+  captureSchedule?: CaptureSchedule;
   onRunStageAnalysis: (params: {
     checkStage: CheckStage;
     captureNumber: number;
@@ -78,10 +127,15 @@ function getCheckStageForCapture(captureInSong: 1 | 2 | 3): CheckStage {
   return "verdict_3";
 }
 
-function getWaitSecondsForCapture(captureInSong: 1 | 2 | 3): number {
-  if (captureInSong === 1) return CAPTURE_1_WAIT_SECONDS; // 0:15 (+15s)
-  if (captureInSong === 2) return CAPTURE_2_WAIT_SECONDS; // 1:00 (+45s)
-  return CAPTURE_3_WAIT_SECONDS; // 2:00 (+60s)
+function getWaitSecondsForCapture(
+  captureInSong: 1 | 2 | 3,
+  schedule: CaptureSchedule
+): number {
+  if (captureInSong === 1) return Math.max(5, schedule.capture1Sec);
+  if (captureInSong === 2) {
+    return Math.max(5, schedule.capture2Sec - schedule.capture1Sec);
+  }
+  return Math.max(5, schedule.capture3Sec - schedule.capture2Sec);
 }
 
 export function useDjDirector({
@@ -90,15 +144,20 @@ export function useDjDirector({
   isPlaying,
   autoDjEnabled,
   hasVisualSource,
+  captureSchedule = DEFAULT_CAPTURE_SCHEDULE,
   onRunStageAnalysis,
   onKeepPlayingDecision,
   onFadeOutAndSkip,
   onLog,
 }: UseDjDirectorOptions) {
+  const safeSchedule = normalizeCaptureSchedule(captureSchedule);
+  const scheduleRef = useRef<CaptureSchedule>(safeSchedule);
+  scheduleRef.current = safeSchedule;
+
   const [stage, setStage] = useState<DjDirectorStage>("IDLE");
   const [captureInSong, setCaptureInSong] = useState<1 | 2 | 3>(1);
   const [secondsRemaining, setSecondsRemaining] = useState<number>(
-    CAPTURE_1_WAIT_SECONDS
+    safeSchedule.capture1Sec
   );
   const [captureHistory, setCaptureHistory] = useState<CaptureSnapshot[]>([]);
   const [verdictReason, setVerdictReason] = useState<string | null>(null);
@@ -144,7 +203,7 @@ export function useDjDirector({
       isExecutingRef.current = false;
       setStage("IDLE");
       setCaptureInSong(1);
-      setSecondsRemaining(CAPTURE_1_WAIT_SECONDS);
+      setSecondsRemaining(scheduleRef.current.capture1Sec);
       setCaptureHistory([]);
       setVerdictReason(null);
       setRoomMomentum("unknown");
@@ -158,7 +217,7 @@ export function useDjDirector({
       isExecutingRef.current = false;
       setStage("WAITING_SONG_START");
       setCaptureInSong(1);
-      setSecondsRemaining(CAPTURE_1_WAIT_SECONDS);
+      setSecondsRemaining(scheduleRef.current.capture1Sec);
       setCaptureHistory([]);
       setVerdictReason(null);
       setRoomMomentum("unknown");
@@ -183,18 +242,36 @@ export function useDjDirector({
     handledSongIdRef.current = songId;
     isExecutingRef.current = false;
 
+    const firstWait = scheduleRef.current.capture1Sec;
     setStage("WAITING_CAPTURE");
     setCaptureInSong(1);
-    setSecondsRemaining(CAPTURE_1_WAIT_SECONDS);
+    setSecondsRemaining(firstWait);
     setCaptureHistory([]);
     setVerdictReason(null);
     setRoomMomentum("unknown");
 
     onLogRef.current(
-      `Director DJ: comenzó "${songTitle}" -> Ciclo 3 fotos iniciado (Foto 1/3 en 0:15).`,
+      `Director DJ: comenzó "${songTitle}" -> Ciclo 3 fotos iniciado (Foto 1/3 en ${formatScheduleMark(
+        firstWait
+      )}).`,
       "info"
     );
   }, [songId, songTitle, signalSeq, signalSongId, autoDjEnabled, hasVisualSource]);
+
+  // Si el usuario acorta el cronograma en Configuración mientras corre una espera, ajustar secondsRemaining
+  useEffect(() => {
+    if (stageRef.current !== "WAITING_CAPTURE") return;
+    const maxForCurrent = getWaitSecondsForCapture(
+      captureInSongRef.current,
+      safeSchedule
+    );
+    setSecondsRemaining((prev) => Math.min(prev, maxForCurrent));
+  }, [
+    safeSchedule.capture1Sec,
+    safeSchedule.capture2Sec,
+    safeSchedule.capture3Sec,
+    safeSchedule,
+  ]);
 
   const executeActiveCapture = useCallback(async () => {
     if (isExecutingRef.current) return;
@@ -244,7 +321,9 @@ export function useDjDirector({
 
         const nextCap: 2 | 3 = currCap === 1 ? 2 : 3;
         setCaptureInSong(nextCap);
-        setSecondsRemaining(getWaitSecondsForCapture(nextCap));
+        setSecondsRemaining(
+          getWaitSecondsForCapture(nextCap, scheduleRef.current)
+        );
         setStage("WAITING_CAPTURE");
         return;
       }
@@ -350,10 +429,10 @@ export function useDjDirector({
   } else if (stage === "WAITING_CAPTURE") {
     const targetMark =
       captureInSong === 1
-        ? "0:15"
+        ? formatScheduleMark(safeSchedule.capture1Sec)
         : captureInSong === 2
-        ? "1:00"
-        : "2:00 • Veredicto";
+        ? formatScheduleMark(safeSchedule.capture2Sec)
+        : `${formatScheduleMark(safeSchedule.capture3Sec)} • Veredicto`;
     statusLabel = isPlaying
       ? `Foto ${captureInSong}/3 (${targetMark}) en ${formatMmSs(
           secondsRemaining

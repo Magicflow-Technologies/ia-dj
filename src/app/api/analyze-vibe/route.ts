@@ -295,6 +295,7 @@ function getBestMemoryGenres(
 function normalizeRecommendedGenres(params: {
   rawGenres: unknown;
   allowedGenres: string[];
+  unexploredGenres: string[];
   action: DjAction;
   queueStrategy: QueueStrategy;
   currentSongGenre?: string;
@@ -303,6 +304,7 @@ function normalizeRecommendedGenres(params: {
   const {
     rawGenres,
     allowedGenres,
+    unexploredGenres,
     action,
     queueStrategy,
     currentSongGenre,
@@ -325,7 +327,7 @@ function normalizeRecommendedGenres(params: {
     }
   }
 
-  // En cambio inmediato (skip_now): garantizar un género distinto al actual, priorizando la Memoria de Sesión
+  // En cambio inmediato (skip_now): garantizar género distinto al actual, equilibrando géneros sin explorar y Memoria de Sesión
   if (action === "skip_now" && currentSongGenre) {
     const currentLower = currentSongGenre.toLowerCase();
     const memoryWinners = getBestMemoryGenres(
@@ -333,10 +335,15 @@ function normalizeRecommendedGenres(params: {
       allowedGenres,
       currentSongGenre
     );
+    const differentUnexplored = unexploredGenres.filter(
+      (g) => g.toLowerCase() !== currentLower
+    );
     const differentParsed = parsed.filter(
       (g) => g.toLowerCase() !== currentLower
     );
-    const combined = [...new Set([...memoryWinners, ...differentParsed])];
+    const combined = [
+      ...new Set([...differentParsed, ...differentUnexplored, ...memoryWinners]),
+    ];
 
     if (combined.length > 0) {
       return combined.slice(0, 2);
@@ -350,11 +357,17 @@ function normalizeRecommendedGenres(params: {
     }
   }
 
-  // En rescate de 4ta+ foto (rescue_next): priorizar el género que más levantó a la gente en la sesión
+  // En rescate (rescue_next): combinar un género sin explorar (si existe) con el ganador de sesión para no quedar atrapado en 2 ritmos
   if (queueStrategy === "rescue_next") {
     const memoryWinners = getBestMemoryGenres(sessionMemory, allowedGenres);
-    if (memoryWinners.length > 0) {
-      const merged = [...new Set([memoryWinners[0], ...parsed])];
+    const merged = [
+      ...new Set([
+        ...parsed,
+        ...(unexploredGenres.length > 0 ? [unexploredGenres[0]] : []),
+        ...(memoryWinners.length > 0 ? [memoryWinners[0]] : []),
+      ]),
+    ];
+    if (merged.length > 0) {
       return merged.slice(0, 2);
     }
   }
@@ -435,6 +448,18 @@ export async function POST(request: Request) {
       );
     }
 
+    const allowedSet = new Set(allowedGenres.map((g) => g.toLowerCase()));
+    const unexploredGenres = Array.isArray(body.unexploredGenres)
+      ? body.unexploredGenres
+          .filter(
+            (g): g is string =>
+              typeof g === "string" &&
+              g.trim().length > 0 &&
+              allowedSet.has(g.trim().toLowerCase())
+          )
+          .map((g) => g.trim())
+      : [];
+
     const eventContext =
       typeof body.eventContext === "string" && body.eventContext.trim().length > 0
         ? body.eventContext.trim()
@@ -445,6 +470,17 @@ export async function POST(request: Request) {
       body.announcerContext.trim().length > 0
         ? body.announcerContext.trim().slice(0, 600)
         : "Sin indicaciones adicionales del anfitrión";
+
+    const shouldGenerateDjComment = body.generateDjComment !== false;
+
+    const recentDjComments = Array.isArray(body.recentDjComments)
+      ? body.recentDjComments
+          .filter(
+            (c): c is string => typeof c === "string" && c.trim().length > 0
+          )
+          .map((c) => c.trim().slice(0, 200))
+          .slice(-6)
+      : [];
 
     const checkStage = normalizeCheckStage(body.checkStage);
     const captureNumber = clampInt(body.captureNumber, 1, 99, 1);
@@ -481,20 +517,138 @@ export async function POST(request: Request) {
             .join("\n")
         : "  - Aún sin historial suficiente en esta sesión";
 
+    const recentCommentsText =
+      recentDjComments.length > 0
+        ? recentDjComments.map((c, idx) => `  ${idx + 1}. "${c}"`).join("\n")
+        : "  - Aún no has hablado en esta sesión";
+
     const userPrompt = [
       `Etapa de chequeo (checkStage): ${checkStage} (Captura #${captureNumber} de esta canción)`,
       `Contexto del evento: ${eventContext}`,
-      `Contexto personalizado para el locutor (announcerContext): ${announcerContext}`,
+      ...(shouldGenerateDjComment
+        ? [
+            `Contexto personalizado para el locutor (announcerContext — intégralo con humor y naturalidad si tiene datos): ${announcerContext}`,
+            `Frases recientes ya dichas por el locutor (recentDjComments — PROHIBIDO repetir la misma palabra de inicio, el mismo apodo o el mismo chiste):\n${recentCommentsText}`,
+          ]
+        : [
+            "MODO CAPTURA SILENCIOSA: El usuario configuró que el locutor NO hable en esta captura. NO generes guion ni frase de locutor; enfócate únicamente en el análisis visual y la recomendación musical.",
+          ]),
       `Canción actual: ${currentSongText}`,
-      `Géneros permitidos (OBLIGATORIO elegir recommendedGenres solo de aquí): ${allowedGenres.join(", ")}`,
+      `Géneros permitidos CON canciones disponibles (OBLIGATORIO elegir recommendedGenres solo de aquí): ${allowedGenres.join(", ")}`,
+      `Géneros disponibles que AÚN NO han sonado en esta fiesta (unexploredGenres): ${
+        unexploredGenres.length > 0
+          ? unexploredGenres.join(", ")
+          : "Todos los géneros disponibles ya sonaron al menos una vez"
+      }`,
       `Historial de capturas de ESTA canción (captureHistory):\n${historyText}`,
       `Memoria Temporal de Sesión — géneros que más levantaron la pista (sessionMemory):\n${memoryText}`,
-      "Analiza la foto adjunta aplicando estrictamente las reglas del skill de DJ profesional con sabor peruano y devuelve únicamente el JSON estructurado.",
+      shouldGenerateDjComment
+        ? "Analiza la foto adjunta aplicando estrictamente las reglas del skill de DJ profesional. Primero identifica en `visualHook` 1 detalle concreto y real de la foto (color de ropa, ubicación en la sala o acción con celular/vaso — NUNCA rasgos físicos) y luego redacta `djComment` reaccionando directamente a ese detalle como un pata peruano real hablando con micro en casa (estilo Jorge Luna): lenguaje oral simple y directo, CERO narración de libro o clichés ('toda la sala explotó', 'candente', 'gozando', 'caramba', 'los prohibidos'), CERO modismos mexicanos/venezolanos/caribeños, PROHIBIDO mencionar nombres de géneros musicales y sin repetir aperturas de recentDjComments. Devuelve únicamente el JSON estructurado."
+        : "Analiza la foto adjunta aplicando estrictamente las reglas de lectura visual y decisión musical del skill de DJ profesional y devuelve únicamente el JSON estructurado (sin visualHook ni djComment).",
     ].join("\n");
 
     const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
     const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim() || null;
     const ai = new GoogleGenAI({ apiKey });
+
+    const schemaProperties = {
+      peopleCount: {
+        type: Type.INTEGER,
+        description: "Cantidad total aproximada de personas visibles",
+      },
+      dancingCouples: {
+        type: Type.INTEGER,
+        description:
+          "Cantidad de parejas juntas (hombre y mujer) claramente bailando; 0 si solo hay gente parada conversando o puros hombres de pie",
+      },
+      dancingCount: {
+        type: Type.INTEGER,
+        description:
+          "Cantidad aproximada de personas bailando realmente (0 si dancingCouples es 0)",
+      },
+      dancefloorFill: {
+        type: Type.STRING,
+        enum: ["vacio", "pocos", "medio", "casi_lleno", "lleno"],
+        description: "Nivel de ocupación de la pista de baile",
+      },
+      ageGroup: {
+        type: Type.STRING,
+        enum: ["ninos", "jovenes", "adultos", "mixto", "vacio"],
+        description: "Rango de edad predominante",
+      },
+      activity: {
+        type: Type.STRING,
+        enum: ["bailando", "conversando", "comiendo", "sentados", "vacio"],
+        description: "Actividad principal observada",
+      },
+      detectedEnergy: {
+        type: Type.INTEGER,
+        description: "Nivel de energía actual detectado del 1 al 10",
+      },
+      recommendedEnergy: {
+        type: Type.INTEGER,
+        description: "Nivel de energía objetivo recomendado del 1 al 10",
+      },
+      recommendedGenres: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description:
+          "Subconjunto de géneros recomendados dentro de allowedGenres",
+      },
+      vibeSummary: {
+        type: Type.STRING,
+        description:
+          "Resumen corto de 1 línea en español de lo que vio la cámara",
+      },
+      ...(shouldGenerateDjComment
+        ? {
+            visualHook: {
+              type: Type.STRING,
+              description:
+                "1 detalle visual específico y real observado en esta foto (solo ropa/color, ubicación en la sala o acción/objeto como celular o vaso; NUNCA físico ni edad) para que djComment reaccione a algo real del momento",
+            },
+            djComment: {
+              type: Type.STRING,
+              description:
+                "Comentario hablado, natural y corto (máximo 22 palabras) en español 100% peruano coloquial de casa (estilo Jorge Luna) reaccionando directamente a `visualHook` en 2da persona. PROHIBIDO narrar como libro/locutor ('toda la sala explotó', 'candente', 'gozando', 'caramba', 'los prohibidos'), PROHIBIDO modismos mexicanos/venezolanos/caribeños, PROHIBIDO mencionar géneros musicales y sin repetir aperturas de recentDjComments; cruza con announcerContext cuando encaje (sin emojis)",
+            },
+          }
+        : {}),
+      action: {
+        type: Type.STRING,
+        enum: ["keep_playing", "skip_now"],
+        description:
+          "keep_playing para dejar sonar la canción actual, o skip_now solo en verdict_3 cuando nadie baila",
+      },
+      queueStrategy: {
+        type: Type.STRING,
+        enum: ["maintain_streak", "rescue_next", "switch_now"],
+        description:
+          "Estrategia de cola: maintain_streak, rescue_next (programar rescate en siguiente pista) o switch_now",
+      },
+      reason: {
+        type: Type.STRING,
+        description:
+          "Justificación clara de 1 frase en español explicando la decisión",
+      },
+    };
+
+    const requiredFields = [
+      "peopleCount",
+      "dancingCouples",
+      "dancingCount",
+      "dancefloorFill",
+      "ageGroup",
+      "activity",
+      "detectedEnergy",
+      "recommendedEnergy",
+      "recommendedGenres",
+      "vibeSummary",
+      ...(shouldGenerateDjComment ? ["visualHook", "djComment"] : []),
+      "action",
+      "queueStrategy",
+      "reason",
+    ];
 
     const requestPayload = {
       contents: [
@@ -518,94 +672,8 @@ export async function POST(request: Request) {
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
-          properties: {
-            peopleCount: {
-              type: Type.INTEGER,
-              description: "Cantidad total aproximada de personas visibles",
-            },
-            dancingCouples: {
-              type: Type.INTEGER,
-              description:
-                "Cantidad de parejas juntas (hombre y mujer) claramente bailando; 0 si solo hay gente parada conversando o puros hombres de pie",
-            },
-            dancingCount: {
-              type: Type.INTEGER,
-              description:
-                "Cantidad aproximada de personas bailando realmente (0 si dancingCouples es 0)",
-            },
-            dancefloorFill: {
-              type: Type.STRING,
-              enum: ["vacio", "pocos", "medio", "casi_lleno", "lleno"],
-              description: "Nivel de ocupación de la pista de baile",
-            },
-            ageGroup: {
-              type: Type.STRING,
-              enum: ["ninos", "jovenes", "adultos", "mixto", "vacio"],
-              description: "Rango de edad predominante",
-            },
-            activity: {
-              type: Type.STRING,
-              enum: ["bailando", "conversando", "comiendo", "sentados", "vacio"],
-              description: "Actividad principal observada",
-            },
-            detectedEnergy: {
-              type: Type.INTEGER,
-              description: "Nivel de energía actual detectado del 1 al 10",
-            },
-            recommendedEnergy: {
-              type: Type.INTEGER,
-              description: "Nivel de energía objetivo recomendado del 1 al 10",
-            },
-            recommendedGenres: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description:
-                "Subconjunto de géneros recomendados dentro de allowedGenres",
-            },
-            vibeSummary: {
-              type: Type.STRING,
-              description:
-                "Resumen corto de 1 línea en español de lo que vio la cámara",
-            },
-            djComment: {
-              type: Type.STRING,
-              description:
-                "Frase corta en español peruano de máximo 22 palabras para el animador, con tono pícaro y sarcasmo blanco basado en la foto y announcerContext (sin groserías ni emojis)",
-            },
-            action: {
-              type: Type.STRING,
-              enum: ["keep_playing", "skip_now"],
-              description:
-                "keep_playing para dejar sonar la canción actual, o skip_now solo en verdict_3 cuando nadie baila",
-            },
-            queueStrategy: {
-              type: Type.STRING,
-              enum: ["maintain_streak", "rescue_next", "switch_now"],
-              description:
-                "Estrategia de cola: maintain_streak, rescue_next (programar rescate en siguiente pista) o switch_now",
-            },
-            reason: {
-              type: Type.STRING,
-              description:
-                "Justificación clara de 1 frase en español explicando la decisión",
-            },
-          },
-          required: [
-            "peopleCount",
-            "dancingCouples",
-            "dancingCount",
-            "dancefloorFill",
-            "ageGroup",
-            "activity",
-            "detectedEnergy",
-            "recommendedEnergy",
-            "recommendedGenres",
-            "vibeSummary",
-            "djComment",
-            "action",
-            "queueStrategy",
-            "reason",
-          ],
+          properties: schemaProperties,
+          required: requiredFields,
         },
         temperature: 0.6,
       },
@@ -729,6 +797,7 @@ export async function POST(request: Request) {
     const recommendedGenres = normalizeRecommendedGenres({
       rawGenres: parsed.recommendedGenres,
       allowedGenres,
+      unexploredGenres,
       action,
       queueStrategy,
       currentSongGenre: body.currentSong?.genre,
@@ -757,10 +826,12 @@ export async function POST(request: Request) {
         parsed.vibeSummary.trim().length > 0
           ? parsed.vibeSummary.replace(/\s+/g, " ").trim()
           : "Ambiente analizado correctamente.",
-      djComment: enforceWordLimit(
-        typeof parsed.djComment === "string" ? parsed.djComment : "",
-        MAX_DJ_COMMENT_WORDS
-      ),
+      djComment: shouldGenerateDjComment
+        ? enforceWordLimit(
+            typeof parsed.djComment === "string" ? parsed.djComment : "",
+            MAX_DJ_COMMENT_WORDS
+          )
+        : "",
       action,
       queueStrategy,
       reason:

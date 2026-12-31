@@ -2,7 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import rawSongs from "@/data/songs.json";
-import { extractYouTubeId } from "@/lib/youtube";
+import {
+  extractYouTubeId,
+  extractYouTubeStartSeconds,
+  getYouTubeTrackKey,
+  withYouTubeStartSeconds,
+} from "@/lib/youtube";
 import {
   ALL_GENRES,
   GENRE_LABELS,
@@ -19,13 +24,21 @@ import {
 const RAW_SONGS: Song[] = rawSongs as Song[];
 const CATALOG_STORAGE_KEY = "ai-dj-fiesta:catalog:v2";
 const LEGACY_CUSTOM_SONGS_KEY = "ai-dj-fiesta:custom-songs:v1";
+const GENRE_TANDA_STORAGE_KEY = "ai-dj-fiesta:genre-tanda-size:v1";
+
+export type GenreTandaSize = 1 | 2 | 3;
+const DEFAULT_GENRE_TANDA_SIZE: GenreTandaSize = 2;
 
 const { catalog: BASE_SONGS_CATALOG, invalidSongs: INVALID_URL_SONGS } =
   RAW_SONGS.reduce<{ catalog: ResolvedSong[]; invalidSongs: Song[] }>(
     (acc, song) => {
       const youtubeId = extractYouTubeId(song.url);
       if (youtubeId) {
-        acc.catalog.push({ ...song, youtubeId, isCustom: false });
+        const startSeconds =
+          typeof song.startSeconds === "number" && song.startSeconds > 0
+            ? Math.floor(song.startSeconds)
+            : extractYouTubeStartSeconds(song.url);
+        acc.catalog.push({ ...song, youtubeId, startSeconds, isCustom: false });
       } else {
         acc.invalidSongs.push(song);
       }
@@ -44,6 +57,8 @@ export interface AddSongByUrlInput {
   genre: Genre;
   energy: number;
   moment: PartyMoment;
+  startSeconds?: number;
+  endSeconds?: number;
   playNext?: boolean;
 }
 
@@ -53,6 +68,17 @@ export interface AddSongByUrlResult {
   song?: ResolvedSong;
 }
 
+export interface BulkAddSongsResult {
+  added: ResolvedSong[];
+  duplicates: {
+    title: string;
+    artist: string;
+    youtubeId: string;
+    existingTitle: string;
+  }[];
+  invalidCount: number;
+}
+
 interface QueueState {
   catalog: ResolvedSong[];
   currentSong: ResolvedSong | null;
@@ -60,6 +86,7 @@ interface QueueState {
   playedIds: string[];
   failedIds: string[];
   targetEnergy: number;
+  genreTandaSize: GenreTandaSize;
   allowedGenres: Genre[];
   aiPreferredGenres: Genre[];
   genreMemory: Partial<Record<Genre, GenrePerformanceStat>>;
@@ -131,11 +158,23 @@ function parseStoredSongsList(raw: string | null): ResolvedSong[] | null {
       if (seenIds.has(obj.id)) continue;
       const youtubeId = extractYouTubeId(obj.url);
       if (!youtubeId) continue;
+      const startSeconds =
+        typeof obj.startSeconds === "number" && obj.startSeconds > 0
+          ? Math.floor(obj.startSeconds)
+          : extractYouTubeStartSeconds(obj.url);
+      const endSeconds =
+        typeof obj.endSeconds === "number" &&
+        Number.isFinite(obj.endSeconds) &&
+        obj.endSeconds > startSeconds
+          ? Math.floor(obj.endSeconds)
+          : undefined;
       seenIds.add(obj.id);
       valid.push({
         id: obj.id,
         url: obj.url,
         youtubeId,
+        startSeconds,
+        ...(endSeconds !== undefined ? { endSeconds } : {}),
         title: obj.title,
         artist: obj.artist,
         genre: obj.genre as Genre,
@@ -169,9 +208,15 @@ function loadStoredCatalog(): {
       window.localStorage.getItem(LEGACY_CUSTOM_SONGS_KEY)
     );
     if (legacyCustom && legacyCustom.length > 0) {
-      const baseYtIds = new Set(BASE_SONGS_CATALOG.map((s) => s.youtubeId));
+      const baseKeys = new Set(
+        BASE_SONGS_CATALOG.map((s) =>
+          getYouTubeTrackKey(s.youtubeId, s.startSeconds)
+        )
+      );
       const uniqueLegacy = legacyCustom
-        .filter((s) => !baseYtIds.has(s.youtubeId))
+        .filter(
+          (s) => !baseKeys.has(getYouTubeTrackKey(s.youtubeId, s.startSeconds))
+        )
         .map((s) => ({ ...s, isCustom: true }));
       const merged = [...BASE_SONGS_CATALOG, ...uniqueLegacy];
       saveCatalogToStorage(merged);
@@ -187,9 +232,24 @@ function saveCatalogToStorage(catalog: ResolvedSong[]): void {
   if (typeof window === "undefined") return;
   try {
     const serializable = catalog.map(
-      ({ id, url, title, artist, genre, energy, moment, isCustom }) => ({
+      ({
         id,
         url,
+        startSeconds,
+        endSeconds,
+        title,
+        artist,
+        genre,
+        energy,
+        moment,
+        isCustom,
+      }) => ({
+        id,
+        url,
+        startSeconds,
+        ...(typeof endSeconds === "number" && endSeconds > startSeconds
+          ? { endSeconds }
+          : {}),
         title,
         artist,
         genre,
@@ -207,29 +267,227 @@ function saveCatalogToStorage(catalog: ResolvedSong[]): void {
   }
 }
 
+/**
+ * Cuando varias pistas comparten el mismo youtubeId (un mix con diferentes &t=...),
+ * asigna automáticamente el tiempo de fin (endSeconds) de cada segmento al inicio
+ * de la siguiente pista más cercana del mismo video.
+ * Así cada tema del mix se comporta como una canción independiente y conserva su
+ * punto de corte incluso si luego eliminas otro segmento del catálogo.
+ */
+function syncMixEndSeconds(
+  catalog: ResolvedSong[],
+  affectedYoutubeIds?: Set<string>
+): ResolvedSong[] {
+  const byVideo = new Map<string, number[]>();
+  for (const song of catalog) {
+    if (affectedYoutubeIds && !affectedYoutubeIds.has(song.youtubeId)) {
+      continue;
+    }
+    const list = byVideo.get(song.youtubeId);
+    if (list) {
+      list.push(song.startSeconds);
+    } else {
+      byVideo.set(song.youtubeId, [song.startSeconds]);
+    }
+  }
+
+  // Solo procesar videos que tienen 2 o más timestamps distintos
+  const sortedTimesByVideo = new Map<string, number[]>();
+  for (const [ytId, times] of byVideo.entries()) {
+    const uniqueSorted = Array.from(new Set(times)).sort((a, b) => a - b);
+    if (uniqueSorted.length >= 2) {
+      sortedTimesByVideo.set(ytId, uniqueSorted);
+    }
+  }
+
+  if (sortedTimesByVideo.size === 0) return catalog;
+
+  return catalog.map((song) => {
+    const times = sortedTimesByVideo.get(song.youtubeId);
+    if (!times) return song;
+
+    const idx = times.indexOf(song.startSeconds);
+    const nextStart =
+      idx >= 0 && idx + 1 < times.length ? times[idx + 1] : undefined;
+
+    if (nextStart === undefined) {
+      return song;
+    }
+
+    // Si aún no tiene endSeconds o el nuevo siguiente corte es anterior al endSeconds actual, ajustarlo
+    if (
+      song.endSeconds === undefined ||
+      song.endSeconds <= song.startSeconds ||
+      nextStart < song.endSeconds
+    ) {
+      return {
+        ...song,
+        endSeconds: nextStart,
+      };
+    }
+
+    return song;
+  });
+}
+
+function loadStoredGenreTandaSize(): GenreTandaSize {
+  if (typeof window === "undefined") return DEFAULT_GENRE_TANDA_SIZE;
+  try {
+    const raw = window.localStorage.getItem(GENRE_TANDA_STORAGE_KEY);
+    const num = Number(raw);
+    if (num === 1 || num === 2 || num === 3) {
+      return num;
+    }
+  } catch {
+    // Ignorar
+  }
+  return DEFAULT_GENRE_TANDA_SIZE;
+}
+
+function saveGenreTandaSize(size: GenreTandaSize): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(GENRE_TANDA_STORAGE_KEY, String(size));
+  } catch {
+    // Ignorar
+  }
+}
+
+function stableSpreadHash(text: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+interface GenreRotationMetrics {
+  playCounts: Map<Genre, number>;
+  lastIndex: Map<Genre, number>;
+  tailGenre: Genre | null;
+  consecutiveSameGenre: number;
+  getConsecutiveInSet: (genreSet: Set<Genre>) => number;
+}
+
+function buildGenreRotationMetrics(
+  catalog: ResolvedSong[],
+  playedIds: string[],
+  queuedSongs: ResolvedSong[] = []
+): GenreRotationMetrics {
+  const byId = new Map<string, ResolvedSong>();
+  for (const s of catalog) {
+    byId.set(s.id, s);
+  }
+
+  const timeline: ResolvedSong[] = [];
+  for (const id of playedIds) {
+    const song = byId.get(id);
+    if (song) timeline.push(song);
+  }
+  for (const qSong of queuedSongs) {
+    if (timeline[timeline.length - 1]?.id !== qSong.id) {
+      timeline.push(qSong);
+    }
+  }
+
+  const playCounts = new Map<Genre, number>();
+  const lastIndex = new Map<Genre, number>();
+
+  timeline.forEach((song, idx) => {
+    playCounts.set(song.genre, (playCounts.get(song.genre) ?? 0) + 1);
+    lastIndex.set(song.genre, idx);
+  });
+
+  const tailGenre =
+    timeline.length > 0 ? timeline[timeline.length - 1].genre : null;
+  let consecutiveSameGenre = 0;
+  if (tailGenre) {
+    for (let i = timeline.length - 1; i >= 0; i -= 1) {
+      if (timeline[i].genre === tailGenre) {
+        consecutiveSameGenre += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  const getConsecutiveInSet = (genreSet: Set<Genre>): number => {
+    let count = 0;
+    for (let i = timeline.length - 1; i >= 0; i -= 1) {
+      if (genreSet.has(timeline[i].genre)) {
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    return count;
+  };
+
+  return {
+    playCounts,
+    lastIndex,
+    tailGenre,
+    consecutiveSameGenre,
+    getConsecutiveInSet,
+  };
+}
+
 function pickBestCandidate(
   candidates: ResolvedSong[],
   targetEnergy: number,
-  previousSong: ResolvedSong | null
+  previousSong: ResolvedSong | null,
+  metrics: GenreRotationMetrics,
+  preferContinueCurrentGenre = false
 ): ResolvedSong | null {
   if (candidates.length === 0) return null;
 
+  let minGenrePlays = Infinity;
+  for (const song of candidates) {
+    const count = metrics.playCounts.get(song.genre) ?? 0;
+    if (count < minGenrePlays) minGenrePlays = count;
+  }
+
   const sorted = [...candidates].sort((a, b) => {
-    const distA = Math.abs(a.energy - targetEnergy);
-    const distB = Math.abs(b.energy - targetEnergy);
-    if (distA !== distB) return distA - distB;
-
-    if (previousSong) {
-      const sameArtistA = a.artist === previousSong.artist ? 1 : 0;
-      const sameArtistB = b.artist === previousSong.artist ? 1 : 0;
-      if (sameArtistA !== sameArtistB) return sameArtistA - sameArtistB;
-
+    // 1. Si estamos en medio de una tanda (ej. 1/2 o 2/3), priorizar continuar el género de la tanda
+    if (preferContinueCurrentGenre && previousSong) {
+      const contA = a.genre === previousSong.genre ? 0 : 1;
+      const contB = b.genre === previousSong.genre ? 0 : 1;
+      if (contA !== contB) return contA - contB;
+    } else if (previousSong) {
+      // Al rotar, evitar repetir el género inmediatamente anterior si hay otros disponibles
       const sameGenreA = a.genre === previousSong.genre ? 1 : 0;
       const sameGenreB = b.genre === previousSong.genre ? 1 : 0;
       if (sameGenreA !== sameGenreB) return sameGenreA - sameGenreB;
     }
 
-    return a.id.localeCompare(b.id);
+    // 2. Balance entre géneros: priorizar géneros que hayan sonado MENOS veces (garantiza que todos roten)
+    const playsA = (metrics.playCounts.get(a.genre) ?? 0) - minGenrePlays;
+    const playsB = (metrics.playCounts.get(b.genre) ?? 0) - minGenrePlays;
+    if (playsA !== playsB) return playsA - playsB;
+
+    // 3. Recencia: priorizar el género que lleva más tiempo sin sonar (nunca sonado = -1 gana primero)
+    const lastA = metrics.lastIndex.get(a.genre) ?? -1;
+    const lastB = metrics.lastIndex.get(b.genre) ?? -1;
+    if (lastA !== lastB) return lastA - lastB;
+
+    // 4. Cercanía a la energía objetivo dentro del género elegido
+    const distA = Math.abs(a.energy - targetEnergy);
+    const distB = Math.abs(b.energy - targetEnergy);
+    if (distA !== distB) return distA - distB;
+
+    // 5. Evitar repetir mismo artista consecutivo
+    if (previousSong) {
+      const sameArtistA = a.artist === previousSong.artist ? 1 : 0;
+      const sameArtistB = b.artist === previousSong.artist ? 1 : 0;
+      if (sameArtistA !== sameArtistB) return sameArtistA - sameArtistB;
+    }
+
+    // 6. Desempate distribuido (evita favorecer siempre IDs alfabéticos song-01, song-02...)
+    return (
+      stableSpreadHash(`${a.id}:${a.title}`) -
+      stableSpreadHash(`${b.id}:${b.title}`)
+    );
   });
 
   return sorted[0] ?? null;
@@ -243,44 +501,109 @@ function selectNextSong(
   allowedGenres: Genre[],
   targetEnergy: number,
   previousSong: ResolvedSong | null,
-  preferredGenres: Genre[] = []
+  preferredGenres: Genre[] = [],
+  genreTandaSize: GenreTandaSize = DEFAULT_GENRE_TANDA_SIZE,
+  queuedSongs: ResolvedSong[] = []
 ): ResolvedSong | null {
   const failedSet = new Set(failedIds);
   const allowedSet = new Set(allowedGenres);
   const playedSet = new Set(playedIds);
-  const playedYoutubeSet = new Set(
+  const playedTrackKeySet = new Set(
     catalog
       .filter((song) => playedSet.has(song.id))
-      .map((song) => song.youtubeId)
+      .map((song) => getYouTubeTrackKey(song.youtubeId, song.startSeconds))
   );
   const preferredSet = new Set(
     preferredGenres.filter((g) => allowedSet.has(g))
   );
 
   // Regla estricta anti-repetición: NUNCA volver a elegir una canción ya reproducida en esta sesión
+  // (diferencia pistas de un mismo mix por su tiempo de inicio &t=...)
   const unplayed = catalog.filter(
     (song) =>
       allowedSet.has(song.genre) &&
       !failedSet.has(song.id) &&
       !excludeIds.has(song.id) &&
       !playedSet.has(song.id) &&
-      !playedYoutubeSet.has(song.youtubeId)
+      !playedTrackKeySet.has(
+        getYouTubeTrackKey(song.youtubeId, song.startSeconds)
+      )
   );
 
   if (unplayed.length === 0) {
     return null;
   }
 
+  const metrics = buildGenreRotationMetrics(catalog, playedIds, queuedSongs);
+
+  // Si la IA recomendó géneros específicos, respetarlos SOLO hasta completar la tanda configurada
+  // y luego rotar obligatoriamente fuera de ese bloque para evitar bucles cerrados (ej. Salsa <-> Merengue)
   if (preferredSet.size > 0) {
-    const unplayedPreferred = unplayed.filter((song) =>
-      preferredSet.has(song.genre)
-    );
-    if (unplayedPreferred.length > 0) {
-      return pickBestCandidate(unplayedPreferred, targetEnergy, previousSong);
+    const consecutiveInPreferred = metrics.getConsecutiveInSet(preferredSet);
+
+    if (consecutiveInPreferred < genreTandaSize) {
+      const unplayedPreferred = unplayed.filter((song) =>
+        preferredSet.has(song.genre)
+      );
+      if (unplayedPreferred.length > 0) {
+        const continueSame =
+          Boolean(previousSong) &&
+          preferredSet.has(previousSong!.genre) &&
+          metrics.consecutiveSameGenre < genreTandaSize;
+        return pickBestCandidate(
+          unplayedPreferred,
+          targetEnergy,
+          previousSong,
+          metrics,
+          continueSame
+        );
+      }
+    } else {
+      // Tanda completada: forzar rotación hacia otro género activo con temas disponibles
+      const outsidePreferred = unplayed.filter(
+        (song) => !preferredSet.has(song.genre)
+      );
+      if (outsidePreferred.length > 0) {
+        return pickBestCandidate(
+          outsidePreferred,
+          targetEnergy,
+          previousSong,
+          metrics,
+          false
+        );
+      }
     }
   }
 
-  return pickBestCandidate(unplayed, targetEnergy, previousSong);
+  // Rotación normal por tandas de tamaño `genreTandaSize` (1, 2 o 3 canciones por género)
+  if (previousSong && metrics.consecutiveSameGenre >= genreTandaSize) {
+    const otherGenres = unplayed.filter(
+      (song) => song.genre !== previousSong.genre
+    );
+    if (otherGenres.length > 0) {
+      return pickBestCandidate(
+        otherGenres,
+        targetEnergy,
+        previousSong,
+        metrics,
+        false
+      );
+    }
+  }
+
+  const continueTanda =
+    genreTandaSize > 1 &&
+    Boolean(previousSong) &&
+    metrics.consecutiveSameGenre > 0 &&
+    metrics.consecutiveSameGenre < genreTandaSize;
+
+  return pickBestCandidate(
+    unplayed,
+    targetEnergy,
+    previousSong,
+    metrics,
+    continueTanda
+  );
 }
 
 function fillQueueToMinimum(
@@ -292,22 +615,25 @@ function fillQueueToMinimum(
   allowedGenres: Genre[],
   targetEnergy: number,
   extraExcludeIds: string[] = [],
-  preferredGenres: Genre[] = []
+  preferredGenres: Genre[] = [],
+  genreTandaSize: GenreTandaSize = DEFAULT_GENRE_TANDA_SIZE
 ): ResolvedSong[] {
   const playedSet = new Set(playedIds);
   const failedSet = new Set(failedIds);
   const extraExcludeSet = new Set(extraExcludeIds);
-  const playedYoutubeSet = new Set(
+  const playedTrackKeySet = new Set(
     catalog
       .filter((song) => playedSet.has(song.id))
-      .map((song) => song.youtubeId)
+      .map((song) => getYouTubeTrackKey(song.youtubeId, song.startSeconds))
   );
 
   const nextQueue = existingQueue.filter(
     (song) =>
       song.id !== currentSong?.id &&
       !playedSet.has(song.id) &&
-      !playedYoutubeSet.has(song.youtubeId) &&
+      !playedTrackKeySet.has(
+        getYouTubeTrackKey(song.youtubeId, song.startSeconds)
+      ) &&
       !failedSet.has(song.id) &&
       !extraExcludeSet.has(song.id)
   );
@@ -332,7 +658,9 @@ function fillQueueToMinimum(
       allowedGenres,
       targetEnergy,
       referenceSong,
-      preferredGenres
+      preferredGenres,
+      genreTandaSize,
+      nextQueue
     );
 
     if (!pickedSong) {
@@ -349,7 +677,8 @@ function fillQueueToMinimum(
 function createInitialQueueState(
   initialEnergy = 7,
   initialGenres: Genre[] = [...ALL_GENRES],
-  catalog: ResolvedSong[] = BASE_SONGS_CATALOG
+  catalog: ResolvedSong[] = BASE_SONGS_CATALOG,
+  genreTandaSize: GenreTandaSize = DEFAULT_GENRE_TANDA_SIZE
 ): QueueState {
   const currentSong = selectNextSong(
     catalog,
@@ -358,7 +687,9 @@ function createInitialQueueState(
     [],
     initialGenres,
     initialEnergy,
-    null
+    null,
+    [],
+    genreTandaSize
   );
 
   const playedIds = currentSong ? [currentSong.id] : [];
@@ -370,7 +701,10 @@ function createInitialQueueState(
     playedIds,
     [],
     initialGenres,
-    initialEnergy
+    initialEnergy,
+    [],
+    [],
+    genreTandaSize
   );
 
   return {
@@ -380,6 +714,7 @@ function createInitialQueueState(
     playedIds,
     failedIds: [],
     targetEnergy: initialEnergy,
+    genreTandaSize,
     allowedGenres: initialGenres,
     aiPreferredGenres: [],
     genreMemory: {},
@@ -408,24 +743,27 @@ export function usePartyQueue() {
     []
   );
 
-  // Carga inicial en cliente: restaura catálogo editado/personalizado de localStorage y emite log inicial
+  // Carga inicial en cliente: restaura catálogo editado/personalizado y tamaño de tanda desde localStorage
   useEffect(() => {
     const { catalog: storedCatalog } = loadStoredCatalog();
+    const storedTandaSize = loadStoredGenreTandaSize();
 
     setState((prev) => {
       if (prev.logs.length > 0) return prev;
 
       const activeCatalog =
         storedCatalog && storedCatalog.length > 0
-          ? storedCatalog
+          ? syncMixEndSeconds(storedCatalog)
           : prev.catalog;
 
       const rebuilt =
-        storedCatalog && storedCatalog.length > 0
+        (storedCatalog && storedCatalog.length > 0) ||
+        storedTandaSize !== prev.genreTandaSize
           ? createInitialQueueState(
               prev.targetEnergy,
               prev.allowedGenres,
-              activeCatalog
+              activeCatalog,
+              storedTandaSize
             )
           : prev;
 
@@ -474,7 +812,11 @@ export function usePartyQueue() {
         };
       }
 
-      const duplicate = state.catalog.find((s) => s.youtubeId === youtubeId);
+      const startSeconds = extractYouTubeStartSeconds(cleanUrl);
+      const trackKey = getYouTubeTrackKey(youtubeId, startSeconds);
+      const duplicate = state.catalog.find(
+        (s) => getYouTubeTrackKey(s.youtubeId, s.startSeconds) === trackKey
+      );
       if (duplicate) {
         return {
           ok: false,
@@ -482,10 +824,19 @@ export function usePartyQueue() {
         };
       }
 
+      const explicitEnd =
+        typeof input.endSeconds === "number" &&
+        Number.isFinite(input.endSeconds) &&
+        input.endSeconds > startSeconds
+          ? Math.floor(input.endSeconds)
+          : undefined;
+
       const newSong: ResolvedSong = {
-        id: `custom-${Date.now()}-${youtubeId}`,
+        id: `custom-${Date.now()}-${youtubeId}-${startSeconds}`,
         url: cleanUrl,
         youtubeId,
+        startSeconds,
+        ...(explicitEnd !== undefined ? { endSeconds: explicitEnd } : {}),
         title: cleanTitle,
         artist: cleanArtist,
         genre: input.genre,
@@ -495,26 +846,45 @@ export function usePartyQueue() {
       };
 
       setState((prev) => {
-        if (prev.catalog.some((s) => s.youtubeId === youtubeId)) {
+        if (
+          prev.catalog.some(
+            (s) => getYouTubeTrackKey(s.youtubeId, s.startSeconds) === trackKey
+          )
+        ) {
           return prev;
         }
 
-        const nextCatalog = [...prev.catalog, newSong];
+        const nextCatalog = syncMixEndSeconds(
+          [...prev.catalog, newSong],
+          new Set([youtubeId])
+        );
         saveCatalogToStorage(nextCatalog);
+        const syncedNewSong =
+          nextCatalog.find((s) => s.id === newSong.id) ?? newSong;
 
-        const nextAllowedGenres = prev.allowedGenres.includes(newSong.genre)
+        const nextAllowedGenres = prev.allowedGenres.includes(
+          syncedNewSong.genre
+        )
           ? prev.allowedGenres
-          : [...prev.allowedGenres, newSong.genre];
+          : [...prev.allowedGenres, syncedNewSong.genre];
 
-        let nextCurrent = prev.currentSong;
-        let nextQueue = [...prev.queue];
+        let nextCurrent = prev.currentSong
+          ? nextCatalog.find((s) => s.id === prev.currentSong?.id) ??
+            prev.currentSong
+          : null;
+        let nextQueue = prev.queue.map(
+          (q) => nextCatalog.find((s) => s.id === q.id) ?? q
+        );
         let nextPlayedIds = [...prev.playedIds];
 
         if (!nextCurrent) {
-          nextCurrent = newSong;
-          nextPlayedIds = [...nextPlayedIds, newSong.id];
+          nextCurrent = syncedNewSong;
+          nextPlayedIds = [...nextPlayedIds, syncedNewSong.id];
         } else if (input.playNext) {
-          nextQueue = [newSong, ...nextQueue.filter((s) => s.id !== newSong.id)];
+          nextQueue = [
+            syncedNewSong,
+            ...nextQueue.filter((s) => s.id !== syncedNewSong.id),
+          ];
         }
 
         const filledQueue = fillQueueToMinimum(
@@ -554,6 +924,168 @@ export function usePartyQueue() {
     [state.catalog]
   );
 
+  const addSongsBulk = useCallback(
+    (inputs: Omit<AddSongByUrlInput, "playNext">[]): BulkAddSongsResult => {
+      const existingByTrackKey = new Map<string, ResolvedSong>();
+      for (const song of state.catalog) {
+        existingByTrackKey.set(
+          getYouTubeTrackKey(song.youtubeId, song.startSeconds),
+          song
+        );
+      }
+
+      const added: ResolvedSong[] = [];
+      const duplicates: BulkAddSongsResult["duplicates"] = [];
+      let invalidCount = 0;
+      const seenNewTrackKeys = new Set<string>();
+      const baseTs = Date.now();
+
+      inputs.forEach((input, idx) => {
+        const cleanUrl = input.url.trim();
+        const youtubeId = extractYouTubeId(cleanUrl);
+        if (!youtubeId) {
+          invalidCount += 1;
+          return;
+        }
+
+        const startSeconds = extractYouTubeStartSeconds(cleanUrl);
+        const trackKey = getYouTubeTrackKey(youtubeId, startSeconds);
+        const cleanTitle = input.title.trim() || `Canción ${youtubeId}`;
+        const cleanArtist = input.artist.trim() || "Artista Varios";
+
+        const existing = existingByTrackKey.get(trackKey);
+        if (existing) {
+          duplicates.push({
+            title: cleanTitle,
+            artist: cleanArtist,
+            youtubeId,
+            existingTitle: existing.title,
+          });
+          return;
+        }
+
+        if (seenNewTrackKeys.has(trackKey)) {
+          duplicates.push({
+            title: cleanTitle,
+            artist: cleanArtist,
+            youtubeId,
+            existingTitle: cleanTitle,
+          });
+          return;
+        }
+
+        seenNewTrackKeys.add(trackKey);
+        const explicitEnd =
+          typeof input.endSeconds === "number" &&
+          Number.isFinite(input.endSeconds) &&
+          input.endSeconds > startSeconds
+            ? Math.floor(input.endSeconds)
+            : undefined;
+        added.push({
+          id: `custom-${baseTs}-${idx}-${youtubeId}-${startSeconds}`,
+          url: cleanUrl,
+          youtubeId,
+          startSeconds,
+          ...(explicitEnd !== undefined ? { endSeconds: explicitEnd } : {}),
+          title: cleanTitle,
+          artist: cleanArtist,
+          genre: input.genre,
+          energy: Math.max(1, Math.min(10, Math.round(input.energy))),
+          moment: input.moment,
+          isCustom: true,
+        });
+      });
+
+      const affectedIds = new Set(added.map((s) => s.youtubeId));
+      const previewMerged = syncMixEndSeconds(
+        [...state.catalog, ...added],
+        affectedIds
+      );
+      const addedById = new Map(added.map((s) => [s.id, s]));
+      const syncedAdded = previewMerged.filter((s) => addedById.has(s.id));
+
+      if (added.length > 0) {
+        setState((prev) => {
+          const prevTrackKeys = new Set(
+            prev.catalog.map((s) =>
+              getYouTubeTrackKey(s.youtubeId, s.startSeconds)
+            )
+          );
+          const trulyNew = added.filter(
+            (s) =>
+              !prevTrackKeys.has(
+                getYouTubeTrackKey(s.youtubeId, s.startSeconds)
+              )
+          );
+          if (trulyNew.length === 0) return prev;
+
+          const nextCatalog = syncMixEndSeconds(
+            [...prev.catalog, ...trulyNew],
+            new Set(trulyNew.map((s) => s.youtubeId))
+          );
+          saveCatalogToStorage(nextCatalog);
+
+          const nextAllowedSet = new Set<Genre>(prev.allowedGenres);
+          for (const song of trulyNew) {
+            nextAllowedSet.add(song.genre);
+          }
+          const nextAllowedGenres = Array.from(nextAllowedSet);
+
+          let nextCurrent = prev.currentSong
+            ? nextCatalog.find((s) => s.id === prev.currentSong?.id) ??
+              prev.currentSong
+            : null;
+          const syncedQueue = prev.queue.map(
+            (q) => nextCatalog.find((s) => s.id === q.id) ?? q
+          );
+          let nextPlayedIds = [...prev.playedIds];
+
+          if (!nextCurrent) {
+            nextCurrent =
+              nextCatalog.find((s) => s.id === trulyNew[0].id) ?? trulyNew[0];
+            nextPlayedIds = [...nextPlayedIds, nextCurrent.id];
+          }
+
+          const filledQueue = fillQueueToMinimum(
+            nextCatalog,
+            nextCurrent,
+            syncedQueue,
+            nextPlayedIds,
+            prev.failedIds,
+            nextAllowedGenres,
+            prev.targetEnergy,
+            [],
+            prev.aiPreferredGenres
+          );
+
+          const dupText =
+            duplicates.length > 0
+              ? ` (${duplicates.length} ya existían y se omitieron)`
+              : "";
+          const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+            {
+              message: `Importación masiva IA: ${trulyNew.length} canción(es) agregada(s) al catálogo${dupText}.`,
+              level: "success",
+            },
+          ]);
+
+          return {
+            ...prev,
+            catalog: nextCatalog,
+            currentSong: nextCurrent,
+            allowedGenres: nextAllowedGenres,
+            queue: filledQueue,
+            playedIds: nextPlayedIds,
+            ...logUpdate,
+          };
+        });
+      }
+
+      return { added: syncedAdded, duplicates, invalidCount };
+    },
+    [state.catalog]
+  );
+
   const updateSong = useCallback(
     (songId: string, input: AddSongByUrlInput): AddSongByUrlResult => {
       const cleanUrl = input.url.trim();
@@ -575,8 +1107,21 @@ export function usePartyQueue() {
         };
       }
 
+      const startSeconds =
+        typeof input.startSeconds === "number" &&
+        Number.isFinite(input.startSeconds) &&
+        input.startSeconds >= 0
+          ? Math.floor(input.startSeconds)
+          : extractYouTubeStartSeconds(cleanUrl);
+      const syncedUrl =
+        typeof input.startSeconds === "number"
+          ? withYouTubeStartSeconds(cleanUrl, startSeconds)
+          : cleanUrl;
+      const trackKey = getYouTubeTrackKey(youtubeId, startSeconds);
       const duplicate = state.catalog.find(
-        (s) => s.id !== songId && s.youtubeId === youtubeId
+        (s) =>
+          s.id !== songId &&
+          getYouTubeTrackKey(s.youtubeId, s.startSeconds) === trackKey
       );
       if (duplicate) {
         return {
@@ -591,10 +1136,19 @@ export function usePartyQueue() {
         const existing = prev.catalog.find((s) => s.id === songId);
         if (!existing) return prev;
 
+        const explicitEnd =
+          typeof input.endSeconds === "number" &&
+          Number.isFinite(input.endSeconds) &&
+          input.endSeconds > startSeconds
+            ? Math.floor(input.endSeconds)
+            : undefined;
+
         const updated: ResolvedSong = {
           ...existing,
-          url: cleanUrl,
+          url: syncedUrl,
           youtubeId,
+          startSeconds,
+          endSeconds: explicitEnd,
           title: cleanTitle,
           artist: cleanArtist,
           genre: input.genre,
@@ -615,8 +1169,10 @@ export function usePartyQueue() {
           s.id === songId ? updated : s
         );
 
-        // Si cambiaron la URL por una canción distinta, la rehabilitamos (y si no está sonando, la habilitamos como pista nueva)
-        const urlChanged = existing.youtubeId !== youtubeId;
+        // Si cambiaron la URL o el tiempo de inicio por una pista distinta, la rehabilitamos
+        const urlChanged =
+          getYouTubeTrackKey(existing.youtubeId, existing.startSeconds) !==
+          trackKey;
         const nextFailedIds = urlChanged
           ? prev.failedIds.filter((id) => id !== songId)
           : prev.failedIds;
@@ -793,7 +1349,8 @@ export function usePartyQueue() {
       const fresh = createInitialQueueState(
         prev.targetEnergy,
         [...ALL_GENRES],
-        BASE_SONGS_CATALOG
+        BASE_SONGS_CATALOG,
+        prev.genreTandaSize
       );
       const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
         {
@@ -807,6 +1364,44 @@ export function usePartyQueue() {
       };
     });
   }, []);
+
+  const importCatalogJson = useCallback(
+    (rawJson: string): { ok: boolean; count?: number; error?: string } => {
+      const parsed = parseStoredSongsList(rawJson);
+      if (!parsed || parsed.length === 0) {
+        return {
+          ok: false,
+          error:
+            "El archivo no contiene un respaldo válido de canciones de AI DJ Fiesta.",
+        };
+      }
+
+      const synced = syncMixEndSeconds(parsed);
+      saveCatalogToStorage(synced);
+
+      setState((prev) => {
+        const fresh = createInitialQueueState(
+          prev.targetEnergy,
+          [...ALL_GENRES],
+          synced,
+          prev.genreTandaSize
+        );
+        const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+          {
+            message: `Respaldo cargado: ${synced.length} canción(es) restauradas en el catálogo.`,
+            level: "success",
+          },
+        ]);
+        return {
+          ...fresh,
+          ...logUpdate,
+        };
+      });
+
+      return { ok: true, count: synced.length };
+    },
+    []
+  );
 
   const nextSong = useCallback((reason: "ended" | "manual" = "manual") => {
     setState((prev) => {
@@ -833,7 +1428,8 @@ export function usePartyQueue() {
           prev.allowedGenres,
           prev.targetEnergy,
           prev.currentSong,
-          prev.aiPreferredGenres
+          prev.aiPreferredGenres,
+          prev.genreTandaSize
         );
       }
 
@@ -850,7 +1446,8 @@ export function usePartyQueue() {
         prev.allowedGenres,
         prev.targetEnergy,
         [],
-        prev.aiPreferredGenres
+        prev.aiPreferredGenres,
+        prev.genreTandaSize
       );
 
       if (nextCurrent) {
@@ -885,21 +1482,35 @@ export function usePartyQueue() {
     (youtubeId: string, errorCode: number, reason: string) => {
       setState((prev) => {
         const pendingLogs: PendingLog[] = [];
-        const matchedSong = prev.catalog.find(
+        const allMatchingSongs = prev.catalog.filter(
           (song) => song.youtubeId === youtubeId
         );
-        const failedSongId = matchedSong?.id ?? prev.currentSong?.id ?? null;
-        const failedLabel = matchedSong
-          ? `${matchedSong.title} (${matchedSong.artist})`
+        const primarySong =
+          (prev.currentSong?.youtubeId === youtubeId
+            ? prev.currentSong
+            : null) ??
+          allMatchingSongs[0] ??
+          prev.currentSong;
+
+        const failedLabel = primarySong
+          ? `${primarySong.title} (${primarySong.artist})`
           : youtubeId;
 
-        const nextFailedIds =
-          failedSongId && !prev.failedIds.includes(failedSongId)
-            ? [...prev.failedIds, failedSongId]
-            : prev.failedIds;
+        const failedIdSet = new Set<string>(prev.failedIds);
+        for (const song of allMatchingSongs) {
+          failedIdSet.add(song.id);
+        }
+        if (prev.currentSong?.youtubeId === youtubeId) {
+          failedIdSet.add(prev.currentSong.id);
+        }
+        const nextFailedIds = Array.from(failedIdSet);
 
+        const affectedCount = allMatchingSongs.length;
         pendingLogs.push({
-          message: `Saltando video no disponible: ${failedLabel} (Error ${errorCode}: ${reason})`,
+          message:
+            affectedCount > 1
+              ? `Video bloqueado/no disponible (${youtubeId}): omitiendo las ${affectedCount} pistas de este mix (Error ${errorCode}: ${reason})`
+              : `Saltando video no disponible: ${failedLabel} (Error ${errorCode}: ${reason})`,
           level: "error",
         });
 
@@ -908,7 +1519,7 @@ export function usePartyQueue() {
 
         const cleanedQueue = prev.queue.filter(
           (song) =>
-            song.id !== failedSongId &&
+            !failedIdSet.has(song.id) &&
             song.youtubeId !== youtubeId &&
             !playedSet.has(song.id)
         );
@@ -924,7 +1535,8 @@ export function usePartyQueue() {
             prev.allowedGenres,
             prev.targetEnergy,
             null,
-            prev.aiPreferredGenres
+            prev.aiPreferredGenres,
+            prev.genreTandaSize
           );
         }
 
@@ -1060,7 +1672,8 @@ export function usePartyQueue() {
         nextAllowedGenres,
         prev.targetEnergy,
         [],
-        nextAiPreferredGenres
+        nextAiPreferredGenres,
+        prev.genreTandaSize
       );
 
       const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
@@ -1262,7 +1875,8 @@ export function usePartyQueue() {
         prev.allowedGenres,
         nextEnergy,
         [],
-        validRecommended
+        validRecommended,
+        prev.genreTandaSize
       );
 
       const genresText =
@@ -1408,7 +2022,8 @@ export function usePartyQueue() {
         prev.allowedGenres,
         nextEnergy,
         [],
-        preferredForQueue
+        preferredForQueue,
+        prev.genreTandaSize
       );
 
       const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
@@ -1430,12 +2045,181 @@ export function usePartyQueue() {
     });
   }, []);
 
+  const markFailedYoutubeIds = useCallback(
+    (blockedYoutubeIds: string[], okYoutubeIds: string[] = []) => {
+      setState((prev) => {
+        const blockedSet = new Set(blockedYoutubeIds);
+        const okSet = new Set(okYoutubeIds);
+        const nextFailedSet = new Set(prev.failedIds);
+
+        for (const song of prev.catalog) {
+          if (blockedSet.has(song.youtubeId)) {
+            nextFailedSet.add(song.id);
+          } else if (okSet.has(song.youtubeId)) {
+            nextFailedSet.delete(song.id);
+          }
+        }
+
+        const nextFailedIds = Array.from(nextFailedSet);
+        const cleanedQueue = prev.queue.filter(
+          (song) => !nextFailedSet.has(song.id)
+        );
+        const filledQueue = fillQueueToMinimum(
+          prev.catalog,
+          prev.currentSong,
+          cleanedQueue,
+          prev.playedIds,
+          nextFailedIds,
+          prev.allowedGenres,
+          prev.targetEnergy,
+          [],
+          prev.aiPreferredGenres
+        );
+
+        const blockedTracksCount = prev.catalog.filter((s) =>
+          blockedSet.has(s.youtubeId)
+        ).length;
+        const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+          {
+            message:
+              blockedTracksCount > 0
+                ? `Verificación de catálogo: ${blockedTracksCount} pista(s) bloqueadas por YouTube detectadas y marcadas.`
+                : `Verificación de catálogo completada: todas las pistas verificadas permiten inserción.`,
+            level: blockedTracksCount > 0 ? "warning" : "success",
+          },
+        ]);
+
+        return {
+          ...prev,
+          failedIds: nextFailedIds,
+          queue: filledQueue,
+          ...logUpdate,
+        };
+      });
+    },
+    []
+  );
+
+  const removeFailedSongs = useCallback(() => {
+    setState((prev) => {
+      if (prev.failedIds.length === 0) return prev;
+      const failedSet = new Set(prev.failedIds);
+      const remainingCatalog = prev.catalog.filter(
+        (song) => !failedSet.has(song.id)
+      );
+      if (remainingCatalog.length === 0) {
+        const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+          {
+            message:
+              "No se pueden eliminar todas las canciones: agrega enlaces válidos primero.",
+            level: "warning",
+          },
+        ]);
+        return { ...prev, ...logUpdate };
+      }
+
+      const removedCount = prev.catalog.length - remainingCatalog.length;
+      saveCatalogToStorage(remainingCatalog);
+
+      let nextPlayedIds = prev.playedIds.filter((id) => !failedSet.has(id));
+      const playedSet = new Set(nextPlayedIds);
+      const cleanedQueue = prev.queue.filter(
+        (s) => !failedSet.has(s.id) && !playedSet.has(s.id)
+      );
+      let nextCurrent =
+        prev.currentSong && !failedSet.has(prev.currentSong.id)
+          ? prev.currentSong
+          : cleanedQueue.shift() ?? null;
+
+      if (!nextCurrent) {
+        nextCurrent = selectNextSong(
+          remainingCatalog,
+          new Set(),
+          nextPlayedIds,
+          [],
+          prev.allowedGenres,
+          prev.targetEnergy,
+          null,
+          prev.aiPreferredGenres
+        );
+      }
+
+      if (nextCurrent && !nextPlayedIds.includes(nextCurrent.id)) {
+        nextPlayedIds = [...nextPlayedIds, nextCurrent.id];
+      }
+
+      const filledQueue = fillQueueToMinimum(
+        remainingCatalog,
+        nextCurrent,
+        cleanedQueue,
+        nextPlayedIds,
+        [],
+        prev.allowedGenres,
+        prev.targetEnergy,
+        [],
+        prev.aiPreferredGenres
+      );
+
+      const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+        {
+          message: `Limpieza completada: ${removedCount} canción(es) bloqueadas por YouTube eliminadas del catálogo.`,
+          level: "success",
+        },
+      ]);
+
+      return {
+        ...prev,
+        catalog: remainingCatalog,
+        currentSong: nextCurrent,
+        queue: filledQueue,
+        playedIds: nextPlayedIds,
+        failedIds: [],
+        ...logUpdate,
+      };
+    });
+  }, []);
+
+  const setGenreTandaSize = useCallback((size: GenreTandaSize) => {
+    saveGenreTandaSize(size);
+    setState((prev) => {
+      if (prev.genreTandaSize === size) return prev;
+      const filledQueue = fillQueueToMinimum(
+        prev.catalog,
+        prev.currentSong,
+        [],
+        prev.playedIds,
+        prev.failedIds,
+        prev.allowedGenres,
+        prev.targetEnergy,
+        [],
+        prev.aiPreferredGenres,
+        size
+      );
+      const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+        {
+          message:
+            size === 1
+              ? "Rotación de géneros: cambiando de género en cada canción (cola recalculada)."
+              : `Rotación de géneros: tandas de máximo ${size} canciones por género (cola recalculada).`,
+          level: "info",
+        },
+      ]);
+      return {
+        ...prev,
+        genreTandaSize: size,
+        queue: filledQueue,
+        ...logUpdate,
+      };
+    });
+  }, []);
+
   const resetSession = useCallback(() => {
     setState((prev) => {
       const fresh = createInitialQueueState(
         prev.targetEnergy,
         prev.allowedGenres,
-        prev.catalog
+        prev.catalog,
+        prev.genreTandaSize
       );
       const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
         {
@@ -1455,12 +2239,17 @@ export function usePartyQueue() {
     const failedSet = new Set(state.failedIds);
     const counts: Record<Genre, number> = {
       cumbia: 0,
+      chicha: 0,
       salsa: 0,
       reggaeton: 0,
       merengue: 0,
       pop_latino: 0,
       rock_espanol: 0,
       hora_loca: 0,
+      carnavales: 0,
+      santiagos: 0,
+      techno: 0,
+      pachanga: 0,
     };
 
     for (const song of state.catalog) {
@@ -1495,6 +2284,43 @@ export function usePartyQueue() {
     ).length;
   }, [state.catalog, state.allowedGenres, state.playedIds, state.failedIds]);
 
+  const playableAllowedGenres = useMemo<Genre[]>(() => {
+    const playedSet = new Set(state.playedIds);
+    const failedSet = new Set(state.failedIds);
+    const playedTrackKeySet = new Set(
+      state.catalog
+        .filter((s) => playedSet.has(s.id))
+        .map((s) => getYouTubeTrackKey(s.youtubeId, s.startSeconds))
+    );
+    const genresWithUnplayed = new Set<Genre>();
+    for (const song of state.catalog) {
+      if (
+        !playedSet.has(song.id) &&
+        !failedSet.has(song.id) &&
+        !playedTrackKeySet.has(
+          getYouTubeTrackKey(song.youtubeId, song.startSeconds)
+        )
+      ) {
+        genresWithUnplayed.add(song.genre);
+      }
+    }
+    const filtered = state.allowedGenres.filter((g) =>
+      genresWithUnplayed.has(g)
+    );
+    return filtered.length > 0 ? filtered : state.allowedGenres;
+  }, [state.catalog, state.allowedGenres, state.playedIds, state.failedIds]);
+
+  const unexploredGenres = useMemo<Genre[]>(() => {
+    const playedSet = new Set(state.playedIds);
+    const playedGenres = new Set<Genre>();
+    for (const song of state.catalog) {
+      if (playedSet.has(song.id)) {
+        playedGenres.add(song.genre);
+      }
+    }
+    return playableAllowedGenres.filter((g) => !playedGenres.has(g));
+  }, [state.catalog, state.playedIds, playableAllowedGenres]);
+
   return {
     catalog: state.catalog,
     currentSong: state.currentSong,
@@ -1503,7 +2329,10 @@ export function usePartyQueue() {
     failedIds: state.failedIds,
     remainingUnplayedCount,
     targetEnergy: state.targetEnergy,
+    genreTandaSize: state.genreTandaSize,
     allowedGenres: state.allowedGenres,
+    playableAllowedGenres,
+    unexploredGenres,
     aiPreferredGenres: state.aiPreferredGenres,
     sessionMemory,
     customSongs,
@@ -1511,13 +2340,18 @@ export function usePartyQueue() {
     catalogCount: state.catalog.length,
     genreCounts,
     addSongByUrl,
+    addSongsBulk,
     updateSong,
     deleteSong,
+    markFailedYoutubeIds,
+    removeFailedSongs,
     queueSongNext,
     restoreDefaultCatalog,
+    importCatalogJson,
     nextSong,
     handleVideoError,
     setTargetEnergy,
+    setGenreTandaSize,
     toggleGenre,
     removeFromQueue,
     playNowFromQueue,

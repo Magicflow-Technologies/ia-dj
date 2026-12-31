@@ -1,14 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowUp,
   Brain,
   CheckCircle2,
+  ClipboardPaste,
   Clock,
   Disc3,
+  Download,
   FastForward,
+  FileSpreadsheet,
   Flame,
   Link2,
   ListMusic,
@@ -28,6 +31,9 @@ import {
   Save,
   ScanEye,
   Search,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
   SkipForward,
   SlidersHorizontal,
   Sparkles,
@@ -35,6 +41,7 @@ import {
   Terminal,
   Trash2,
   Trophy,
+  Upload,
   Users,
   Volume2,
   VolumeX,
@@ -50,17 +57,37 @@ import {
   type DualDeckStatus,
 } from "@/components/DualDeckYouTubePlayer";
 import {
+  DEFAULT_CAPTURE_SCHEDULE,
+  formatScheduleMark,
+  formatScheduleRange,
+  normalizeCaptureSchedule,
   useDjDirector,
+  type CaptureSchedule,
   type TrackStartSignal,
 } from "@/hooks/useDjDirector";
 import { useDjVoice } from "@/hooks/useDjVoice";
-import { usePartyQueue } from "@/hooks/usePartyQueue";
+import {
+  usePartyQueue,
+  type GenreTandaSize,
+} from "@/hooks/usePartyQueue";
 import {
   triggerDjTransitionSfx,
   type TransitionHint,
   type TransitionStyle,
 } from "@/lib/djSfx";
-import { extractYouTubeId } from "@/lib/youtube";
+import {
+  extractAllYouTubeUrls,
+  extractYouTubeId,
+  extractYouTubeStartSeconds,
+  formatStartSeconds,
+  getYouTubeTrackKey,
+  parseTimeToSeconds,
+  resolveSongEndSeconds,
+} from "@/lib/youtube";
+import {
+  checkYouTubeEmbedBatch,
+  type EmbedCheckResult,
+} from "@/lib/youtubeEmbedCheck";
 import {
   ACTIVITY_LABELS,
   AGE_GROUP_LABELS,
@@ -80,6 +107,7 @@ import {
   type ResolvedSong,
   type SystemLogLevel,
   type VibeAnalysis,
+  type VoiceCaptureConfig,
 } from "@/types/dj";
 
 const DUCK_TARGET_VOLUME = 20;
@@ -89,7 +117,7 @@ const DUCK_FADE_UP_MS = 450;
 const CROSSFADE_OPTIONS_SEC = [4, 6, 8] as const;
 const VOICE_COOLDOWN_OPTIONS_SEC = [15, 30, 60] as const;
 const SAMPLE_PERUVIAN_LINE =
-  "¡Habla barrio! Ya prendió la cabina de AI DJ Fiesta, a soltar los prohibidos que la noche recién empieza.";
+  "Oe, los que están ahí sentados con el celular... ya suelten el WhatsApp un ratito pues causa, vengan al medio.";
 const TRANSITION_STYLE_OPTIONS: readonly {
   id: TransitionStyle;
   label: string;
@@ -104,6 +132,91 @@ const TRANSITION_STYLE_OPTIONS: readonly {
   },
 ] as const;
 const ANNOUNCER_CONTEXT_STORAGE_KEY = "ai-dj-fiesta:announcer-context:v1";
+const CAPTURE_SCHEDULE_STORAGE_KEY = "ai-dj-fiesta:capture-schedule:v1";
+const VOICE_CAPTURE_CONFIG_STORAGE_KEY = "ai-dj-fiesta:voice-capture-config:v1";
+const DEFAULT_VOICE_CAPTURE_CONFIG: VoiceCaptureConfig = {
+  capture1: false,
+  capture2: false,
+  capture3: true,
+};
+const VOICE_CAPTURE_PRESETS: readonly {
+  label: string;
+  desc: string;
+  config: VoiceCaptureConfig;
+}[] = [
+  {
+    label: "Cada captura (1, 2 y 3)",
+    desc: "Habla y genera frase en las 3 fotos",
+    config: { capture1: true, capture2: true, capture3: true },
+  },
+  {
+    label: "Las dos primeras (1 y 2)",
+    desc: "Habla en Foto 1 y Foto 2; Foto 3 silenciosa",
+    config: { capture1: true, capture2: true, capture3: false },
+  },
+  {
+    label: "Solo la 2da foto",
+    desc: "Solo genera y habla en la Foto 2",
+    config: { capture1: false, capture2: true, capture3: false },
+  },
+  {
+    label: "Solo la última (Foto 3)",
+    desc: "Ahorra frases en Foto 1 y 2; habla en Veredicto",
+    config: { capture1: false, capture2: false, capture3: true },
+  },
+  {
+    label: "Ninguna (Silencio)",
+    desc: "Solo analiza la pista sin generar guiones",
+    config: { capture1: false, capture2: false, capture3: false },
+  },
+] as const;
+
+function shouldSpeakForStage(
+  stage: CheckStage,
+  cfg: VoiceCaptureConfig
+): boolean {
+  if (stage === "capture_1") return cfg.capture1;
+  if (stage === "capture_2") return cfg.capture2;
+  if (stage === "verdict_3" || stage === "monitor_4_plus") return cfg.capture3;
+  return true; // Lectura manual ('initial') siempre genera frase
+}
+
+function formatVoiceCaptureSummary(cfg: VoiceCaptureConfig): string {
+  const active: string[] = [];
+  if (cfg.capture1) active.push("Foto 1");
+  if (cfg.capture2) active.push("Foto 2");
+  if (cfg.capture3) active.push("Foto 3");
+  if (active.length === 0) return "Ninguna (silencio)";
+  if (active.length === 3) return "Foto 1, 2 y 3";
+  if (active.length === 2) return `${active[0]} y ${active[1]}`;
+  return `Solo ${active[0]}`;
+}
+const CAPTURE_SCHEDULE_PRESETS: readonly {
+  label: string;
+  desc: string;
+  schedule: CaptureSchedule;
+}[] = [
+  {
+    label: "Demo rápida",
+    desc: "Ideal para pruebas en vivo",
+    schedule: { capture1Sec: 10, capture2Sec: 25, capture3Sec: 45 },
+  },
+  {
+    label: "Mix / Pistas cortas",
+    desc: "Ideal para cortes de mix (~1:30)",
+    schedule: { capture1Sec: 15, capture2Sec: 40, capture3Sec: 70 },
+  },
+  {
+    label: "Estándar (Original)",
+    desc: "Ritmo equilibrado para fiesta",
+    schedule: DEFAULT_CAPTURE_SCHEDULE,
+  },
+  {
+    label: "Canciones largas",
+    desc: "Más paciencia antes del veredicto",
+    schedule: { capture1Sec: 25, capture2Sec: 80, capture3Sec: 150 },
+  },
+] as const;
 const ALL_MOMENTS: readonly PartyMoment[] = [
   "previa",
   "calentamiento",
@@ -168,20 +281,28 @@ export default function HomePage() {
     failedIds,
     remainingUnplayedCount,
     targetEnergy,
+    genreTandaSize,
     allowedGenres,
+    playableAllowedGenres,
+    unexploredGenres,
     aiPreferredGenres,
     sessionMemory,
     logs,
     catalogCount,
     genreCounts,
     addSongByUrl,
+    addSongsBulk,
     updateSong,
     deleteSong,
+    markFailedYoutubeIds,
+    removeFailedSongs,
     queueSongNext,
     restoreDefaultCatalog,
+    importCatalogJson,
     nextSong,
     handleVideoError,
     setTargetEnergy,
+    setGenreTandaSize,
     toggleGenre,
     removeFromQueue,
     playNowFromQueue,
@@ -194,13 +315,61 @@ export default function HomePage() {
   } = usePartyQueue();
 
   const [activeTab, setActiveTab] = useState<
-    "cabina" | "canciones" | "locutor"
+    "cabina" | "canciones" | "locutor" | "configuracion"
   >("cabina");
+  const [captureSchedule, setCaptureSchedule] = useState<CaptureSchedule>(
+    DEFAULT_CAPTURE_SCHEDULE
+  );
+  const [voiceCaptureConfig, setVoiceCaptureConfig] =
+    useState<VoiceCaptureConfig>(DEFAULT_VOICE_CAPTURE_CONFIG);
+  const [lastSpokenScript, setLastSpokenScript] = useState<{
+    comment: string;
+    summary: string;
+    timestamp: string;
+  } | null>(null);
   const [eventName, setEventName] = useState<string>("Año Nuevo 2026");
   const [announcerContext, setAnnouncerContext] = useState<string>("");
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
 
-  // Estado formulario: Agregar canción por URL
+  // Estado formulario: Agregar canción (Modo IA masivo desde Excel + Modo manual)
+  const [songInputMode, setSongInputMode] = useState<"ai_bulk" | "manual">(
+    "ai_bulk"
+  );
+  const [bulkSongsText, setBulkSongsText] = useState<string>("");
+  const [isImportingBulk, setIsImportingBulk] = useState<boolean>(false);
+  const [isCheckingBulkEmbeds, setIsCheckingBulkEmbeds] =
+    useState<boolean>(false);
+  const [bulkCheckProgress, setBulkCheckProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
+  const [bulkEmbedChecks, setBulkEmbedChecks] = useState<
+    Record<string, EmbedCheckResult>
+  >({});
+  const [isCheckingManualUrl, setIsCheckingManualUrl] =
+    useState<boolean>(false);
+  const [manualUrlCheck, setManualUrlCheck] = useState<EmbedCheckResult | null>(
+    null
+  );
+  const [isCheckingCatalog, setIsCheckingCatalog] = useState<boolean>(false);
+  const [catalogCheckProgress, setCatalogCheckProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
+  const [bulkImportResult, setBulkImportResult] = useState<{
+    type: "error" | "success";
+    message: string;
+    added?: ResolvedSong[];
+    duplicates?: {
+      title: string;
+      artist: string;
+      youtubeId: string;
+      existingTitle: string;
+    }[];
+    duplicateInBatchCount?: number;
+    truncatedCount?: number;
+  } | null>(null);
+
   const [newSongUrl, setNewSongUrl] = useState<string>("");
   const [newSongTitle, setNewSongTitle] = useState<string>("");
   const [newSongArtist, setNewSongArtist] = useState<string>("");
@@ -224,7 +393,14 @@ export default function HomePage() {
   const [editSongGenre, setEditSongGenre] = useState<Genre>("cumbia");
   const [editSongEnergy, setEditSongEnergy] = useState<number>(8);
   const [editSongMoment, setEditSongMoment] = useState<PartyMoment>("fiesta");
+  const [editSongStartInput, setEditSongStartInput] = useState<string>("");
+  const [editSongEndInput, setEditSongEndInput] = useState<string>("");
   const [editFeedback, setEditFeedback] = useState<string | null>(null);
+  const [backupFeedback, setBackupFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
   const [baseVolume, setBaseVolume] = useState<number>(85);
   const [effectiveVolume, setEffectiveVolume] = useState<number>(85);
   const [isDucking, setIsDucking] = useState<boolean>(false);
@@ -270,6 +446,7 @@ export default function HomePage() {
   const analyzeAbortRef = useRef<AbortController | null>(null);
   const fadeOutTimeoutRef = useRef<number | null>(null);
   const trackStartSeqRef = useRef<number>(0);
+  const recentDjCommentsRef = useRef<string[]>([]);
   const currentSongRef = useRef(currentSong);
   currentSongRef.current = currentSong;
 
@@ -304,17 +481,98 @@ export default function HomePage() {
     };
   }, [clearDuckTimers]);
 
-  // Restaurar contexto personalizado del locutor desde localStorage solo en cliente
+  // Restaurar contexto personalizado del locutor y tiempos de captura desde localStorage solo en cliente
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(ANNOUNCER_CONTEXT_STORAGE_KEY);
       if (saved) {
         setAnnouncerContext(saved);
       }
+      const savedSchedule = window.localStorage.getItem(
+        CAPTURE_SCHEDULE_STORAGE_KEY
+      );
+      if (savedSchedule) {
+        const parsed = JSON.parse(savedSchedule) as Partial<CaptureSchedule>;
+        setCaptureSchedule(normalizeCaptureSchedule(parsed));
+      }
+      const savedVoiceCaps = window.localStorage.getItem(
+        VOICE_CAPTURE_CONFIG_STORAGE_KEY
+      );
+      if (savedVoiceCaps) {
+        const parsed = JSON.parse(
+          savedVoiceCaps
+        ) as Partial<VoiceCaptureConfig>;
+        setVoiceCaptureConfig({
+          capture1: Boolean(parsed.capture1),
+          capture2: Boolean(parsed.capture2),
+          capture3:
+            typeof parsed.capture3 === "boolean" ? parsed.capture3 : true,
+        });
+      }
     } catch {
       // Ignorar si localStorage no está disponible
     }
   }, []);
+
+  const handleVoiceCaptureConfigChange = useCallback(
+    (next: Partial<VoiceCaptureConfig>, logLabel?: string) => {
+      setVoiceCaptureConfig((prev) => {
+        const updated: VoiceCaptureConfig = {
+          capture1:
+            typeof next.capture1 === "boolean" ? next.capture1 : prev.capture1,
+          capture2:
+            typeof next.capture2 === "boolean" ? next.capture2 : prev.capture2,
+          capture3:
+            typeof next.capture3 === "boolean" ? next.capture3 : prev.capture3,
+        };
+        try {
+          window.localStorage.setItem(
+            VOICE_CAPTURE_CONFIG_STORAGE_KEY,
+            JSON.stringify(updated)
+          );
+        } catch {
+          // Ignorar si localStorage no está disponible
+        }
+        const summary = formatVoiceCaptureSummary(updated);
+        addLog(
+          logLabel
+            ? `Voz del locutor (${logLabel}): ${summary}.`
+            : `Locutor configurado para hablar en: ${summary}.`,
+          "info"
+        );
+        return updated;
+      });
+    },
+    [addLog]
+  );
+
+  const voiceCaptureSummary = formatVoiceCaptureSummary(voiceCaptureConfig);
+
+  const handleCaptureScheduleChange = useCallback(
+    (next: Partial<CaptureSchedule>, logMessage?: string) => {
+      setCaptureSchedule((prev) => {
+        const normalized = normalizeCaptureSchedule({ ...prev, ...next });
+        try {
+          window.localStorage.setItem(
+            CAPTURE_SCHEDULE_STORAGE_KEY,
+            JSON.stringify(normalized)
+          );
+        } catch {
+          // Ignorar si localStorage no está disponible
+        }
+        if (logMessage) {
+          addLog(
+            `${logMessage} (${formatScheduleRange(normalized)})`,
+            "info"
+          );
+        }
+        return normalized;
+      });
+    },
+    [addLog]
+  );
+
+  const scheduleRangeLabel = formatScheduleRange(captureSchedule);
 
   const handleAnnouncerContextChange = useCallback((value: string) => {
     setAnnouncerContext(value);
@@ -328,20 +586,438 @@ export default function HomePage() {
   const extractedNewSongId = newSongUrl.trim()
     ? extractYouTubeId(newSongUrl)
     : null;
+  const extractedNewSongStart = newSongUrl.trim()
+    ? extractYouTubeStartSeconds(newSongUrl)
+    : 0;
   const extractedEditSongId = editSongUrl.trim()
     ? extractYouTubeId(editSongUrl)
     : null;
 
-  const startEditingSong = useCallback((song: ResolvedSong) => {
-    setEditingSongId(song.id);
-    setEditSongUrl(song.url);
-    setEditSongTitle(song.title);
-    setEditSongArtist(song.artist);
-    setEditSongGenre(song.genre);
-    setEditSongEnergy(song.energy);
-    setEditSongMoment(song.moment);
-    setEditFeedback(null);
-  }, []);
+  const bulkDetection = useMemo(() => {
+    const detected = extractAllYouTubeUrls(bulkSongsText);
+    const uniqueKeys = new Set<string>();
+    const videoRowCounts = new Map<string, number>();
+    for (const item of detected) {
+      uniqueKeys.add(item.trackKey);
+      videoRowCounts.set(
+        item.youtubeId,
+        (videoRowCounts.get(item.youtubeId) ?? 0) + 1
+      );
+    }
+    const existingTrackKeys = new Set(
+      catalog.map((s) => getYouTubeTrackKey(s.youtubeId, s.startSeconds))
+    );
+    let alreadyInCatalog = 0;
+    const newUniqueVideoIds = new Set<string>();
+    const seenNewKeys = new Set<string>();
+    for (const item of detected) {
+      if (existingTrackKeys.has(item.trackKey)) {
+        if (!seenNewKeys.has(`existing:${item.trackKey}`)) {
+          seenNewKeys.add(`existing:${item.trackKey}`);
+          alreadyInCatalog += 1;
+        }
+      } else {
+        newUniqueVideoIds.add(item.youtubeId);
+      }
+    }
+
+    const allUniqueVideoIds = Array.from(videoRowCounts.keys());
+    const blockedVideos: {
+      youtubeId: string;
+      rowsCount: number;
+      result: EmbedCheckResult;
+    }[] = [];
+    let checkedOkVideos = 0;
+    let blockedRowsCount = 0;
+
+    for (const ytId of allUniqueVideoIds) {
+      const check = bulkEmbedChecks[ytId];
+      if (!check) continue;
+      if (check.status === "blocked") {
+        const rowsCount = videoRowCounts.get(ytId) ?? 1;
+        blockedVideos.push({ youtubeId: ytId, rowsCount, result: check });
+        blockedRowsCount += rowsCount;
+      } else if (check.status === "ok") {
+        checkedOkVideos += 1;
+      }
+    }
+
+    const newUrls = Math.max(0, uniqueKeys.size - alreadyInCatalog);
+    const newValidUrls = detected.filter(
+      (item, idx, arr) =>
+        arr.findIndex((x) => x.trackKey === item.trackKey) === idx &&
+        !existingTrackKeys.has(item.trackKey) &&
+        bulkEmbedChecks[item.youtubeId]?.status !== "blocked"
+    ).length;
+
+    return {
+      totalUrls: detected.length,
+      uniqueUrls: uniqueKeys.size,
+      uniqueVideoIds: allUniqueVideoIds,
+      newUniqueVideoIds: Array.from(newUniqueVideoIds),
+      alreadyInCatalog,
+      newUrls,
+      newValidUrls,
+      blockedVideos,
+      blockedRowsCount,
+      checkedOkVideos,
+    };
+  }, [bulkSongsText, catalog, bulkEmbedChecks]);
+
+  const removeBlockedLinesFromText = useCallback(
+    (sourceText: string, blockedIdSet: Set<string>): string => {
+      if (blockedIdSet.size === 0) return sourceText;
+      const lines = sourceText.split(/\r?\n/);
+      const kept = lines.filter((line) => {
+        const urls = extractAllYouTubeUrls(line);
+        if (urls.length === 0) return true;
+        return urls.some((u) => !blockedIdSet.has(u.youtubeId));
+      });
+      return kept.join("\n").trim();
+    },
+    []
+  );
+
+  const handleRemoveBlockedFromBulkText = useCallback(() => {
+    const blockedSet = new Set(
+      bulkDetection.blockedVideos.map((b) => b.youtubeId)
+    );
+    if (blockedSet.size === 0) return;
+    const cleaned = removeBlockedLinesFromText(bulkSongsText, blockedSet);
+    setBulkSongsText(cleaned);
+    setBulkImportResult(null);
+  }, [bulkDetection.blockedVideos, bulkSongsText, removeBlockedLinesFromText]);
+
+  const handleVerifyBulkUrls = useCallback(async () => {
+    const idsToCheck = bulkDetection.uniqueVideoIds;
+    if (idsToCheck.length === 0) {
+      setBulkImportResult({
+        type: "error",
+        message:
+          "No se detectó ningún enlace válido de YouTube para verificar.",
+      });
+      return;
+    }
+
+    setIsCheckingBulkEmbeds(true);
+    setBulkCheckProgress({ completed: 0, total: idsToCheck.length });
+    setBulkImportResult(null);
+
+    try {
+      const resultsMap = await checkYouTubeEmbedBatch(idsToCheck, {
+        onProgress: (completed, total, latest) => {
+          setBulkCheckProgress({ completed, total });
+          setBulkEmbedChecks((prev) => ({
+            ...prev,
+            [latest.youtubeId]: latest,
+          }));
+        },
+      });
+
+      const merged: Record<string, EmbedCheckResult> = {};
+      resultsMap.forEach((val, key) => {
+        merged[key] = val;
+      });
+      setBulkEmbedChecks((prev) => ({ ...prev, ...merged }));
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "No se pudo verificar los enlaces en YouTube.";
+      setBulkImportResult({
+        type: "error",
+        message: msg,
+      });
+    } finally {
+      setIsCheckingBulkEmbeds(false);
+      setBulkCheckProgress(null);
+    }
+  }, [bulkDetection.uniqueVideoIds]);
+
+  const handleVerifyManualUrl = useCallback(async () => {
+    if (!extractedNewSongId) return;
+    setIsCheckingManualUrl(true);
+    setManualUrlCheck(null);
+    try {
+      const map = await checkYouTubeEmbedBatch([extractedNewSongId], {
+        forceRecheck: true,
+      });
+      const res = map.get(extractedNewSongId) ?? null;
+      setManualUrlCheck(res);
+    } finally {
+      setIsCheckingManualUrl(false);
+    }
+  }, [extractedNewSongId]);
+
+  const handleVerifyCatalogUrls = useCallback(async () => {
+    const uniqueIds = Array.from(new Set(catalog.map((s) => s.youtubeId)));
+    if (uniqueIds.length === 0) return;
+
+    setIsCheckingCatalog(true);
+    setCatalogCheckProgress({ completed: 0, total: uniqueIds.length });
+    setBackupFeedback(null);
+
+    try {
+      const resultsMap = await checkYouTubeEmbedBatch(uniqueIds, {
+        onProgress: (completed, total) => {
+          setCatalogCheckProgress({ completed, total });
+        },
+      });
+
+      const blockedIds: string[] = [];
+      const okIds: string[] = [];
+      resultsMap.forEach((res, ytId) => {
+        if (res.status === "blocked") blockedIds.push(ytId);
+        else if (res.status === "ok") okIds.push(ytId);
+      });
+
+      markFailedYoutubeIds(blockedIds, okIds);
+      const affectedSongsCount = catalog.filter((s) =>
+        blockedIds.includes(s.youtubeId)
+      ).length;
+
+      setBackupFeedback({
+        type: blockedIds.length > 0 ? "error" : "success",
+        message:
+          blockedIds.length > 0
+            ? `Verificación lista: se detectaron ${blockedIds.length} video(s) bloqueados (${affectedSongsCount} pista(s) afectadas). Revisa las etiquetas rojas abajo.`
+            : `¡Todo limpio! Los ${uniqueIds.length} video(s) únicos del catálogo permiten reproducción incrustada.`,
+      });
+    } catch {
+      setBackupFeedback({
+        type: "error",
+        message: "No se pudo completar la verificación del catálogo en YouTube.",
+      });
+    } finally {
+      setIsCheckingCatalog(false);
+      setCatalogCheckProgress(null);
+    }
+  }, [catalog, markFailedYoutubeIds]);
+
+  const handleBulkImportWithAi = useCallback(
+    async (options?: { skipBlocked?: boolean }) => {
+      const trimmed = bulkSongsText.trim();
+      if (!trimmed) {
+        setBulkImportResult({
+          type: "error",
+          message:
+            "Pega primero tu lista de enlaces y géneros desde Excel o texto.",
+        });
+        return;
+      }
+
+      if (bulkDetection.uniqueUrls === 0) {
+        setBulkImportResult({
+          type: "error",
+          message:
+            "No se detectó ningún enlace válido de YouTube, YouTube Music o youtu.be en el texto.",
+        });
+        return;
+      }
+
+      if (bulkDetection.newUrls === 0) {
+        setBulkImportResult({
+          type: "error",
+          message: `Las ${bulkDetection.uniqueUrls} URL(s) detectadas ya están registradas en el catálogo.`,
+        });
+        return;
+      }
+
+      // Paso 1: Validar en YouTube si alguno de los enlaces nuevos está bloqueado antes de guardar
+      setIsCheckingBulkEmbeds(true);
+      setBulkImportResult(null);
+
+      let checkResultsMap: Map<string, EmbedCheckResult>;
+      try {
+        const idsToVerify = bulkDetection.newUniqueVideoIds;
+        setBulkCheckProgress({ completed: 0, total: idsToVerify.length });
+        checkResultsMap = await checkYouTubeEmbedBatch(idsToVerify, {
+          onProgress: (completed, total, latest) => {
+            setBulkCheckProgress({ completed, total });
+            setBulkEmbedChecks((prev) => ({
+              ...prev,
+              [latest.youtubeId]: latest,
+            }));
+          },
+        });
+        const merged: Record<string, EmbedCheckResult> = {};
+        checkResultsMap.forEach((val, key) => {
+          merged[key] = val;
+        });
+        setBulkEmbedChecks((prev) => ({ ...prev, ...merged }));
+      } catch {
+        checkResultsMap = new Map();
+      } finally {
+        setIsCheckingBulkEmbeds(false);
+        setBulkCheckProgress(null);
+      }
+
+      const blockedSet = new Set<string>();
+      checkResultsMap.forEach((res, ytId) => {
+        if (res.status === "blocked") {
+          blockedSet.add(ytId);
+        }
+      });
+
+      if (blockedSet.size > 0 && !options?.skipBlocked) {
+        const validNewRemaining = extractAllYouTubeUrls(trimmed).filter(
+          (item) => !blockedSet.has(item.youtubeId)
+        ).length;
+        setBulkImportResult({
+          type: "error",
+          message:
+            validNewRemaining > 0
+              ? `Se detectaron ${blockedSet.size} video(s) bloqueados por YouTube antes de guardar. Quítalos o pulsa "Registrar solo las válidas".`
+              : `Todos los enlaces nuevos pegados (${blockedSet.size} video(s)) están bloqueados por YouTube para inserción externa. No se guardó nada.`,
+        });
+        return;
+      }
+
+      const textToSend =
+        blockedSet.size > 0
+          ? removeBlockedLinesFromText(trimmed, blockedSet)
+          : trimmed;
+
+      if (!textToSend || extractAllYouTubeUrls(textToSend).length === 0) {
+        setBulkImportResult({
+          type: "error",
+          message:
+            "No quedaron enlaces válidos después de descartar los bloqueados por YouTube.",
+        });
+        return;
+      }
+
+      // Paso 2: Enviar solo los enlaces válidos a Gemini y guardar en el catálogo
+      setIsImportingBulk(true);
+      setBulkImportResult(null);
+
+      try {
+        const response = await fetch("/api/import-songs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rawText: textToSend }),
+        });
+
+        const data = (await response.json()) as {
+          songs?: {
+            url: string;
+            youtubeId: string;
+            title: string;
+            artist: string;
+            genre: Genre;
+            energy: number;
+            moment: PartyMoment;
+          }[];
+          stats?: {
+            detectedUrls: number;
+            parsedCount: number;
+            duplicateInBatchCount: number;
+            truncatedCount: number;
+          };
+          error?: string;
+        };
+
+        if (!response.ok || !Array.isArray(data.songs)) {
+          throw new Error(
+            data.error ||
+              `Error HTTP ${response.status} al procesar la lista con IA.`
+          );
+        }
+
+        const bulkRes = addSongsBulk(
+          data.songs.map((s) => ({
+            url: s.url,
+            title: s.title,
+            artist: s.artist,
+            genre: s.genre,
+            energy: s.energy,
+            moment: s.moment,
+          }))
+        );
+
+        const dupBatch = data.stats?.duplicateInBatchCount ?? 0;
+        const truncated = data.stats?.truncatedCount ?? 0;
+
+        if (bulkRes.added.length === 0) {
+          setBulkImportResult({
+            type: "error",
+            message:
+              bulkRes.duplicates.length > 0
+                ? `Todas las canciones válidas detectadas (${bulkRes.duplicates.length}) ya existían en el catálogo.`
+                : "No se pudo registrar ninguna canción nueva.",
+            duplicates: bulkRes.duplicates,
+            duplicateInBatchCount: dupBatch,
+            truncatedCount: truncated,
+          });
+          return;
+        }
+
+        const parts: string[] = [
+          `${bulkRes.added.length} canción(es) verificada(s) y registrada(s) por la IA`,
+        ];
+        if (blockedSet.size > 0) {
+          parts.push(`${blockedSet.size} video(s) bloqueado(s) omitido(s)`);
+        }
+        if (bulkRes.duplicates.length > 0) {
+          parts.push(`${bulkRes.duplicates.length} ya existían`);
+        }
+        if (dupBatch > 0) {
+          parts.push(`${dupBatch} repetida(s) en el pegado`);
+        }
+        if (truncated > 0) {
+          parts.push(`${truncated} omitidas por límite de lote`);
+        }
+
+        setBulkImportResult({
+          type: "success",
+          message: `${parts.join(" • ")}.`,
+          added: bulkRes.added,
+          duplicates: bulkRes.duplicates,
+          duplicateInBatchCount: dupBatch,
+          truncatedCount: truncated,
+        });
+        setBulkSongsText("");
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Error inesperado al registrar canciones con IA.";
+        setBulkImportResult({
+          type: "error",
+          message: msg,
+        });
+        addLog(`Error importación IA: ${msg}`, "error");
+      } finally {
+        setIsImportingBulk(false);
+      }
+    },
+    [
+      bulkSongsText,
+      bulkDetection,
+      removeBlockedLinesFromText,
+      addSongsBulk,
+      addLog,
+    ]
+  );
+
+  const startEditingSong = useCallback(
+    (song: ResolvedSong) => {
+      setEditingSongId(song.id);
+      setEditSongUrl(song.url);
+      setEditSongTitle(song.title);
+      setEditSongArtist(song.artist);
+      setEditSongGenre(song.genre);
+      setEditSongEnergy(song.energy);
+      setEditSongMoment(song.moment);
+      setEditSongStartInput(formatStartSeconds(song.startSeconds));
+      const effectiveEnd = resolveSongEndSeconds(song, catalog);
+      setEditSongEndInput(
+        effectiveEnd !== null ? formatStartSeconds(effectiveEnd) : ""
+      );
+      setEditFeedback(null);
+    },
+    [catalog]
+  );
 
   const cancelEditingSong = useCallback(() => {
     setEditingSongId(null);
@@ -350,6 +1026,33 @@ export default function HomePage() {
 
   const saveEditingSong = useCallback(() => {
     if (!editingSongId) return;
+
+    const trimmedStart = editSongStartInput.trim();
+    let parsedStartSeconds = 0;
+    if (trimmedStart.length > 0) {
+      const parsedStart = parseTimeToSeconds(trimmedStart);
+      if (parsedStart === null || parsedStart < 0) {
+        setEditFeedback(
+          "El tiempo de inicio no es válido. Usa formato mm:ss o segundos (ej. 1:42 o 102)."
+        );
+        return;
+      }
+      parsedStartSeconds = parsedStart;
+    }
+
+    const trimmedEnd = editSongEndInput.trim();
+    let parsedEndSeconds: number | undefined;
+    if (trimmedEnd.length > 0) {
+      const parsed = parseTimeToSeconds(trimmedEnd);
+      if (parsed === null || parsed <= parsedStartSeconds) {
+        setEditFeedback(
+          `El tiempo de fin debe ser mayor al inicio (${formatStartSeconds(parsedStartSeconds)}), por ejemplo 3:15 o 195.`
+        );
+        return;
+      }
+      parsedEndSeconds = parsed;
+    }
+
     const res = updateSong(editingSongId, {
       url: editSongUrl,
       title: editSongTitle,
@@ -357,6 +1060,8 @@ export default function HomePage() {
       genre: editSongGenre,
       energy: editSongEnergy,
       moment: editSongMoment,
+      startSeconds: parsedStartSeconds,
+      endSeconds: parsedEndSeconds,
     });
     if (!res.ok) {
       setEditFeedback(res.error ?? "No se pudo guardar el reemplazo.");
@@ -373,7 +1078,83 @@ export default function HomePage() {
     editSongGenre,
     editSongEnergy,
     editSongMoment,
+    editSongStartInput,
+    editSongEndInput,
   ]);
+
+  const handleExportCatalogJson = useCallback(() => {
+    try {
+      const exportData = catalog.map((song) => {
+        const effectiveEnd = resolveSongEndSeconds(song, catalog);
+        return {
+          id: song.id,
+          url: song.url,
+          startSeconds: song.startSeconds,
+          ...(effectiveEnd !== null ? { endSeconds: effectiveEnd } : {}),
+          title: song.title,
+          artist: song.artist,
+          genre: song.genre,
+          energy: song.energy,
+          moment: song.moment,
+          isCustom: Boolean(song.isCustom),
+        };
+      });
+      const blob = new Blob([JSON.stringify(exportData, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const today = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `ai-dj-catalogo-${today}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBackupFeedback({
+        type: "success",
+        message: `Respaldo exportado (${exportData.length} canciones). Cárgalo en tu otra PC con "Cargar JSON".`,
+      });
+    } catch {
+      setBackupFeedback({
+        type: "error",
+        message: "No se pudo generar el archivo de respaldo JSON.",
+      });
+    }
+  }, [catalog]);
+
+  const handleImportCatalogFile = useCallback(
+    async (file: File | null) => {
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const res = importCatalogJson(text);
+        if (!res.ok) {
+          setBackupFeedback({
+            type: "error",
+            message: res.error ?? "No se pudo cargar el respaldo JSON.",
+          });
+          return;
+        }
+        cancelEditingSong();
+        setBackupFeedback({
+          type: "success",
+          message: `¡Respaldo cargado! ${res.count} canciones restauradas en esta máquina.`,
+        });
+      } catch {
+        setBackupFeedback({
+          type: "error",
+          message: "Error leyendo el archivo JSON seleccionado.",
+        });
+      }
+    },
+    [importCatalogJson, cancelEditingSong]
+  );
+
+  const currentEffectiveEndSeconds = useMemo(
+    () => (currentSong ? resolveSongEndSeconds(currentSong, catalog) : null),
+    [currentSong, catalog]
+  );
 
   const filteredCatalog = catalog.filter((song) => {
     if (catalogGenreFilter !== "all" && song.genre !== catalogGenreFilter) {
@@ -647,13 +1428,20 @@ export default function HomePage() {
     setIsPlaying(playing);
   }, []);
 
-  const handleTrackStarted = useCallback((youtubeId: string) => {
+  const handleTrackStarted = useCallback((trackKeyOrYoutubeId: string) => {
     const active = currentSongRef.current;
-    if (!active || active.youtubeId !== youtubeId) return;
+    if (!active) return;
+    const activeKey = getYouTubeTrackKey(active.youtubeId, active.startSeconds);
+    if (
+      trackKeyOrYoutubeId !== activeKey &&
+      trackKeyOrYoutubeId !== active.youtubeId
+    ) {
+      return;
+    }
     trackStartSeqRef.current += 1;
     setTrackStartSignal({
       songId: active.id,
-      youtubeId,
+      youtubeId: active.youtubeId,
       seq: trackStartSeqRef.current,
     });
   }, []);
@@ -692,11 +1480,15 @@ export default function HomePage() {
       captureHistory?: CaptureSnapshot[];
       previousAnalysis?: VibeAnalysis | null;
       applyToQueue?: boolean;
+      generateDjComment?: boolean;
     }): Promise<VibeAnalysis | null> => {
       if (isAnalyzingRef.current) return null;
 
       const stageToSend: CheckStage = options.checkStage ?? "initial";
       const captureNumberToSend = options.captureNumber ?? 1;
+      const shouldGenComment =
+        options.generateDjComment ??
+        shouldSpeakForStage(stageToSend, voiceCaptureConfig);
       isAnalyzingRef.current = true;
       setIsAnalyzing(true);
       setVibeError(null);
@@ -716,6 +1508,8 @@ export default function HomePage() {
         imageBase64: options.imageBase64,
         eventContext: eventName.trim() || "Fiesta latina en casa",
         announcerContext: announcerContext.trim(),
+        recentDjComments: recentDjCommentsRef.current,
+        generateDjComment: shouldGenComment,
         currentSong: currentSong
           ? {
               title: currentSong.title,
@@ -724,7 +1518,8 @@ export default function HomePage() {
               energy: currentSong.energy,
             }
           : null,
-        allowedGenres: [...allowedGenres],
+        allowedGenres: [...playableAllowedGenres],
+        unexploredGenres: [...unexploredGenres],
         previousAnalysis: options.previousAnalysis ?? null,
         captureHistory: options.captureHistory ?? [],
         sessionMemory,
@@ -755,6 +1550,19 @@ export default function HomePage() {
         const analysis = data as VibeAnalysis;
         setLastVibe(analysis);
         setLastCheckStage(stageToSend);
+
+        if (analysis.djComment.trim()) {
+          const cleanComment = analysis.djComment.trim();
+          recentDjCommentsRef.current = [
+            ...recentDjCommentsRef.current,
+            cleanComment,
+          ].slice(-6);
+          setLastSpokenScript({
+            comment: cleanComment,
+            summary: analysis.vibeSummary,
+            timestamp: analysis.timestamp,
+          });
+        }
 
         // Registrar reacción en la Memoria Temporal de Sesión para el género actual
         if (currentSong) {
@@ -799,8 +1607,10 @@ export default function HomePage() {
     [
       eventName,
       announcerContext,
+      voiceCaptureConfig,
       currentSong,
-      allowedGenres,
+      playableAllowedGenres,
+      unexploredGenres,
       sessionMemory,
       autoApplyAi,
       recordGenreReaction,
@@ -855,17 +1665,27 @@ export default function HomePage() {
     [runVibeAnalysis, voiceEnabled, speakDjLine]
   );
 
-  // Veredicto 3/3 -> mantener pista: actualiza cola y suelta frase del locutor con Audio Ducking
+  // Veredicto 3/3 -> mantener pista: actualiza cola y suelta frase del locutor si Foto 3 está activa
   const handleKeepPlayingWithVoice = useCallback(
     (analysis: VibeAnalysis) => {
       applyVibeRecommendation(analysis);
-      if (voiceEnabled) {
+      if (
+        voiceEnabled &&
+        voiceCaptureConfig.capture3 &&
+        analysis.djComment.trim()
+      ) {
         void speakDjLine(analysis.djComment, {
+          force: true,
           energyHint: analysis.recommendedEnergy,
         });
       }
     },
-    [applyVibeRecommendation, voiceEnabled, speakDjLine]
+    [
+      applyVibeRecommendation,
+      voiceEnabled,
+      voiceCaptureConfig.capture3,
+      speakDjLine,
+    ]
   );
 
   // Cambio reactivo del DJ (skip_now): Doble Deck con Vinyl Brake + Crossfade + Voz del Locutor
@@ -887,8 +1707,12 @@ export default function HomePage() {
         skipToVibeRecommendation(analysis);
         setIsPlaying(true);
 
-        // El locutor anuncia el cambio de ritmo encima de la transición
-        if (voiceEnabled) {
+        // El locutor anuncia el cambio de ritmo encima de la transición solo si Foto 3 está activa
+        if (
+          voiceEnabled &&
+          voiceCaptureConfig.capture3 &&
+          analysis.djComment.trim()
+        ) {
           void speakDjLine(analysis.djComment, {
             force: true,
             energyHint: analysis.recommendedEnergy,
@@ -902,7 +1726,13 @@ export default function HomePage() {
         }, 2500);
       });
     },
-    [clearDuckTimers, skipToVibeRecommendation, voiceEnabled, speakDjLine]
+    [
+      clearDuckTimers,
+      skipToVibeRecommendation,
+      voiceEnabled,
+      voiceCaptureConfig.capture3,
+      speakDjLine,
+    ]
   );
 
   const handleDirectorStageAnalysis = useCallback(
@@ -920,18 +1750,40 @@ export default function HomePage() {
         return null;
       }
 
-      return runVibeAnalysis({
+      const willSpeakOnThisStage = shouldSpeakForStage(
+        params.checkStage,
+        voiceCaptureConfig
+      );
+
+      const analysis = await runVibeAnalysis({
         imageBase64: frame.imageBase64,
         source: frame.source,
         sourceName: frame.sourceName,
         checkStage: params.checkStage,
         captureNumber: params.captureNumber,
         captureHistory: params.captureHistory,
+        generateDjComment: willSpeakOnThisStage,
         // En verdict_3 el Director decide si aplica cola (keep_playing) o hace fade-out+skip (skip_now)
         applyToQueue: params.checkStage !== "verdict_3",
       });
+
+      // Para Foto 1/3 y Foto 2/3, si el usuario activó el locutor en esa captura, hablar al instante
+      if (
+        analysis &&
+        willSpeakOnThisStage &&
+        voiceEnabled &&
+        analysis.djComment.trim() &&
+        (params.checkStage === "capture_1" || params.checkStage === "capture_2")
+      ) {
+        void speakDjLine(analysis.djComment, {
+          force: true,
+          energyHint: analysis.recommendedEnergy,
+        });
+      }
+
+      return analysis;
     },
-    [runVibeAnalysis, addLog]
+    [runVibeAnalysis, voiceCaptureConfig, voiceEnabled, speakDjLine, addLog]
   );
 
   const hasVisualSource = isCameraActive || simulatedPhotosCount > 0;
@@ -949,6 +1801,7 @@ export default function HomePage() {
     isPlaying,
     autoDjEnabled: autoApplyAi,
     hasVisualSource,
+    captureSchedule,
     onRunStageAnalysis: handleDirectorStageAnalysis,
     onKeepPlayingDecision: handleKeepPlayingWithVoice,
     onFadeOutAndSkip: handleFadeOutAndSkip,
@@ -1127,6 +1980,22 @@ export default function HomePage() {
               />
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("configuracion")}
+            className={`inline-flex items-center gap-2 whitespace-nowrap rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === "configuracion"
+                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200 shadow-sm"
+                : "border-transparent bg-transparent text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+            }`}
+          >
+            <Settings className="h-3.5 w-3.5" />
+            <span>Configuración</span>
+            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
+              {scheduleRangeLabel}
+            </span>
+          </button>
         </nav>
       </header>
 
@@ -1145,7 +2014,10 @@ export default function HomePage() {
             {currentSong ? (
               <DualDeckYouTubePlayer
                 videoId={currentSong.youtubeId}
+                startSeconds={currentSong.startSeconds}
+                endSeconds={currentEffectiveEndSeconds}
                 nextVideoId={queue[0]?.youtubeId ?? null}
+                nextStartSeconds={queue[0]?.startSeconds ?? 0}
                 volume={effectiveVolume}
                 isPlaying={isPlaying}
                 crossfadeSeconds={crossfadeSeconds}
@@ -1249,6 +2121,18 @@ export default function HomePage() {
                       <span className="rounded-full bg-slate-800 border border-slate-700 px-2.5 py-0.5 text-xs font-medium text-slate-300">
                         {MOMENT_LABELS[currentSong.moment]}
                       </span>
+                      {(currentSong.startSeconds > 0 ||
+                        currentEffectiveEndSeconds !== null) && (
+                        <span
+                          title="Segmento de mix tratado como pista independiente"
+                          className="rounded-full bg-sky-500/15 border border-sky-500/35 px-2.5 py-0.5 text-xs font-semibold text-sky-300 tabular-nums"
+                        >
+                          {formatStartSeconds(currentSong.startSeconds)} →{" "}
+                          {currentEffectiveEndSeconds !== null
+                            ? formatStartSeconds(currentEffectiveEndSeconds)
+                            : "fin"}
+                        </span>
+                      )}
                     </>
                   )}
                 </div>
@@ -1540,21 +2424,29 @@ export default function HomePage() {
                     Visión y Director DJ IA
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    1 ciclo de 3 fotos por canción (0:15 → 1:00 → 2:00) +
+                    1 ciclo de 3 fotos por canción ({scheduleRangeLabel}) +
                     memoria de sesión (Gemini)
                   </p>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {/* Indicador fijo del cronograma por ciclo */}
-                <div
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950 px-3 py-1.5 text-[11px] font-semibold text-slate-300 tabular-nums"
-                  title="Cronograma por ciclo: Foto 1 a los 0:15, Foto 2 a la 1:00, Foto 3 a las 2:00"
+                {/* Indicador clicable del cronograma por ciclo (lleva a Configuración) */}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("configuracion")}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950 px-3 py-1.5 text-[11px] font-semibold text-slate-300 tabular-nums transition hover:border-emerald-500/50 hover:text-emerald-200"
+                  title={`Cronograma por ciclo: Foto 1 a los ${formatScheduleMark(
+                    captureSchedule.capture1Sec
+                  )}, Foto 2 a los ${formatScheduleMark(
+                    captureSchedule.capture2Sec
+                  )}, Foto 3 a los ${formatScheduleMark(
+                    captureSchedule.capture3Sec
+                  )}. Clic para editar en Configuración.`}
                 >
                   <Clock className="h-3.5 w-3.5 text-emerald-400" />
-                  <span>0:15 → 1:00 → 2:00</span>
-                </div>
+                  <span>{scheduleRangeLabel}</span>
+                </button>
 
                 {/* Toggle Auto-DJ Reactivo */}
                 <button
@@ -1564,7 +2456,7 @@ export default function HomePage() {
                     setAutoApplyAi(next);
                     addLog(
                       next
-                        ? "Auto-DJ reactivo activado (ciclo 0:15 → 1:00 → 2:00 por canción)."
+                        ? `Auto-DJ reactivo activado (ciclo ${scheduleRangeLabel} por canción).`
                         : "Auto-DJ reactivo desactivado (modo manual).",
                       "info"
                     );
@@ -1890,7 +2782,7 @@ export default function HomePage() {
                                 {isVoiceLoading ? "Generando voz..." : "Detener"}
                               </span>
                             </button>
-                          ) : (
+                          ) : lastVibe.djComment.trim() ? (
                             <button
                               type="button"
                               onClick={() =>
@@ -1904,12 +2796,32 @@ export default function HomePage() {
                               <Volume2 className="h-3 w-3" />
                               <span>Hablar ahora</span>
                             </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab("configuracion")}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:border-emerald-500/50 hover:text-emerald-200"
+                            >
+                              <Settings className="h-3 w-3" />
+                              <span>Configurar</span>
+                            </button>
                           )}
                         </div>
                       </div>
-                      <p className="text-sm font-semibold italic text-white leading-snug">
-                        &ldquo;{lastVibe.djComment}&rdquo;
-                      </p>
+                      {lastVibe.djComment.trim() ? (
+                        <p className="text-sm font-semibold italic text-white leading-snug">
+                          &ldquo;{lastVibe.djComment}&rdquo;
+                        </p>
+                      ) : (
+                        <p className="text-xs text-slate-400 leading-snug">
+                          Captura silenciosa (no se generó frase para no gastar
+                          guiones). Habla en:{" "}
+                          <strong className="text-emerald-300">
+                            {voiceCaptureSummary}
+                          </strong>
+                          .
+                        </p>
+                      )}
                     </div>
                   </div>
                 ) : (
@@ -2319,20 +3231,27 @@ export default function HomePage() {
             </div>
           </div>
 
-          {/* Formulario principal: Agregar Canción por URL */}
+          {/* Formulario principal: Importar desde Excel con IA o Agregar 1 canción manual */}
           <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 sm:p-6 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-center gap-2.5 text-white">
                 <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
-                  <Link2 className="h-4 w-4" />
+                  {songInputMode === "ai_bulk" ? (
+                    <Sparkles className="h-4 w-4" />
+                  ) : (
+                    <Link2 className="h-4 w-4" />
+                  )}
                 </div>
                 <div>
                   <h2 className="text-base font-bold uppercase tracking-wider">
-                    Agregar Canción por URL
+                    {songInputMode === "ai_bulk"
+                      ? "Importar Canciones con IA (Excel / Lista)"
+                      : "Agregar Canción por URL"}
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Pega cualquier enlace de YouTube, YouTube Music o youtu.be
-                    (ignora parámetros &amp;si= o &amp;list=)
+                    {songInputMode === "ai_bulk"
+                      ? "Copia tus columnas de Excel (URL + Género, en cualquier orden) y pégalas aquí. La IA extrae título, artista, energía y momento automáticamente."
+                      : "Pega cualquier enlace de YouTube, YouTube Music o youtu.be (ignora parámetros &si= o &list=)"}
                   </p>
                 </div>
               </div>
@@ -2341,185 +3260,580 @@ export default function HomePage() {
               </span>
             </div>
 
-            <div className="space-y-4">
-              {/* URL */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label
-                    htmlFor="tab-new-song-url"
-                    className="text-xs font-semibold text-slate-200"
-                  >
-                    URL de YouTube / YouTube Music
-                  </label>
-                  {newSongUrl.trim().length > 0 && (
-                    <span
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                        extractedNewSongId
-                          ? "bg-emerald-500/15 text-emerald-300"
-                          : "bg-rose-500/15 text-rose-300"
-                      }`}
-                    >
-                      {extractedNewSongId
-                        ? `ID extraído: ${extractedNewSongId}`
-                        : "URL no reconocida"}
-                    </span>
-                  )}
-                </div>
-                <input
-                  id="tab-new-song-url"
-                  type="url"
-                  value={newSongUrl}
-                  onChange={(e) => {
-                    setNewSongUrl(e.target.value);
-                    setAddSongFeedback(null);
-                  }}
-                  placeholder="https://music.youtube.com/watch?v=... o https://youtu.be/..."
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-                />
-              </div>
-
-              {/* Título y Artista */}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="tab-new-song-title"
-                    className="text-xs font-semibold text-slate-200"
-                  >
-                    Título de la canción
-                  </label>
-                  <input
-                    id="tab-new-song-title"
-                    type="text"
-                    value={newSongTitle}
-                    onChange={(e) => {
-                      setNewSongTitle(e.target.value);
-                      setAddSongFeedback(null);
-                    }}
-                    placeholder="Ej. Que Levante La Mano"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="tab-new-song-artist"
-                    className="text-xs font-semibold text-slate-200"
-                  >
-                    Artista o grupo
-                  </label>
-                  <input
-                    id="tab-new-song-artist"
-                    type="text"
-                    value={newSongArtist}
-                    onChange={(e) => {
-                      setNewSongArtist(e.target.value);
-                      setAddSongFeedback(null);
-                    }}
-                    placeholder="Ej. Grupo 5"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              {/* Género, Momento y Energía */}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="tab-new-song-genre"
-                    className="text-xs font-semibold text-slate-200"
-                  >
-                    Género
-                  </label>
-                  <select
-                    id="tab-new-song-genre"
-                    value={newSongGenre}
-                    onChange={(e) => setNewSongGenre(e.target.value as Genre)}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
-                  >
-                    {ALL_GENRES.map((g) => (
-                      <option key={g} value={g}>
-                        {GENRE_LABELS[g]}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="tab-new-song-moment"
-                    className="text-xs font-semibold text-slate-200"
-                  >
-                    Momento de la fiesta
-                  </label>
-                  <select
-                    id="tab-new-song-moment"
-                    value={newSongMoment}
-                    onChange={(e) =>
-                      setNewSongMoment(e.target.value as PartyMoment)
-                    }
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
-                  >
-                    {ALL_MOMENTS.map((m) => (
-                      <option key={m} value={m}>
-                        {MOMENT_LABELS[m]}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="tab-new-song-energy"
-                    className="text-xs font-semibold text-slate-200"
-                  >
-                    Energía (1 a 10)
-                  </label>
-                  <select
-                    id="tab-new-song-energy"
-                    value={newSongEnergy}
-                    onChange={(e) => setNewSongEnergy(Number(e.target.value))}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
-                  >
-                    {Array.from({ length: 10 }, (_, idx) => idx + 1).map((n) => (
-                      <option key={n} value={n}>
-                        Energía {n}/10
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {addSongFeedback && (
-                <p
-                  className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${
-                    addSongFeedback.type === "error"
-                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                  }`}
-                >
-                  {addSongFeedback.message}
-                </p>
-              )}
-
-              {/* Botones */}
-              <div className="flex flex-wrap items-center gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => handleAddSongSubmit(false)}
-                  className="inline-flex flex-1 min-w-[180px] items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-950 px-5 py-3 text-sm font-semibold text-slate-100 transition hover:border-emerald-500/50 hover:text-emerald-200"
-                >
-                  <PlusCircle className="h-4 w-4 text-emerald-400" />
-                  <span>Agregar al catálogo</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleAddSongSubmit(true)}
-                  className="inline-flex flex-1 min-w-[180px] items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400"
-                >
-                  <Play className="h-4 w-4 fill-current" />
-                  <span>Agregar y poner siguiente</span>
-                </button>
-              </div>
+            {/* Selector de modo: Pegar lista con IA vs Manual */}
+            <div className="grid grid-cols-1 gap-2 rounded-xl border border-slate-800 bg-slate-950/80 p-1.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSongInputMode("ai_bulk");
+                  setAddSongFeedback(null);
+                }}
+                className={`inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition ${
+                  songInputMode === "ai_bulk"
+                    ? "bg-emerald-500 text-slate-950 shadow-sm"
+                    : "text-slate-300 hover:bg-slate-900 hover:text-white"
+                }`}
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span>Pegar lista con IA (Excel / Rápido)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSongInputMode("manual");
+                  setBulkImportResult(null);
+                }}
+                className={`inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition ${
+                  songInputMode === "manual"
+                    ? "bg-emerald-500 text-slate-950 shadow-sm"
+                    : "text-slate-300 hover:bg-slate-900 hover:text-white"
+                }`}
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                <span>Manual (1 canción)</span>
+              </button>
             </div>
+
+            {songInputMode === "ai_bulk" ? (
+              <div className="space-y-4">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="tab-bulk-songs-textarea"
+                      className="text-xs font-semibold text-slate-200"
+                    >
+                      Pega tu lista de URLs y géneros (directo desde Excel, Sheets o notas)
+                    </label>
+                    {bulkSongsText.trim().length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold tabular-nums ${
+                            bulkDetection.newUrls > 0
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-amber-500/15 text-amber-300"
+                          }`}
+                        >
+                          {bulkDetection.uniqueUrls > 0
+                            ? `${bulkDetection.uniqueUrls} URL(s) detectada(s) • ${bulkDetection.newUrls} nueva(s)`
+                            : "Sin enlaces de YouTube detectados"}
+                        </span>
+                        {bulkDetection.alreadyInCatalog > 0 && (
+                          <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-400 tabular-nums">
+                            {bulkDetection.alreadyInCatalog} ya en catálogo
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <textarea
+                    id="tab-bulk-songs-textarea"
+                    rows={7}
+                    value={bulkSongsText}
+                    disabled={isImportingBulk || isCheckingBulkEmbeds}
+                    onChange={(e) => {
+                      setBulkSongsText(e.target.value);
+                      if (bulkImportResult) setBulkImportResult(null);
+                    }}
+                    placeholder={`Pega tus filas directo desde Excel (Ctrl+V). Ejemplos soportados:\nhttps://www.youtube.com/watch?v=w_LWtxTDr44\tCumbia\nhttps://youtu.be/YXnjy5YlDwk\tSalsa\nReggaeton\thttps://music.youtube.com/watch?v=6BTjG-dhf5s\n\nTambién puedes pegar con encabezados (ej. "CUMBIA:" y debajo sus enlaces) o columnas extra de título/artista.`}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 font-mono text-xs leading-relaxed text-white placeholder:font-sans placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-60"
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span>
+                      Antes de guardar, el sistema verifica automáticamente en
+                      silencio si algún enlace está bloqueado por YouTube para
+                      inserción externa.
+                    </span>
+                  </div>
+                </div>
+
+                {/* Botones de acción IA + Verificador */}
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={
+                      isImportingBulk ||
+                      isCheckingBulkEmbeds ||
+                      bulkDetection.newUrls === 0
+                    }
+                    onClick={() => void handleBulkImportWithAi()}
+                    className="inline-flex flex-1 min-w-[220px] items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {isCheckingBulkEmbeds ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>
+                          Verificando en YouTube
+                          {bulkCheckProgress
+                            ? ` (${bulkCheckProgress.completed}/${bulkCheckProgress.total})`
+                            : "..."}
+                        </span>
+                      </>
+                    ) : isImportingBulk ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>Leyendo YouTube y registrando con IA...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-4 w-4" />
+                        <span>
+                          {bulkDetection.newUrls > 0
+                            ? `Verificar y registrar ${bulkDetection.newUrls} canción(es) con IA`
+                            : "Verificar y registrar con IA"}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={
+                      isImportingBulk ||
+                      isCheckingBulkEmbeds ||
+                      bulkDetection.uniqueVideoIds.length === 0
+                    }
+                    onClick={() => void handleVerifyBulkUrls()}
+                    title="Probar en silencio si los enlaces pegados están bloqueados en YouTube antes de importar"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-3 text-xs font-bold text-sky-200 transition hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>
+                      Probar bloqueos ({bulkDetection.uniqueVideoIds.length})
+                    </span>
+                  </button>
+
+                  {bulkSongsText.trim().length > 0 &&
+                    !isImportingBulk &&
+                    !isCheckingBulkEmbeds && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBulkSongsText("");
+                          setBulkImportResult(null);
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-xs font-semibold text-slate-300 transition hover:border-rose-500/40 hover:text-rose-200"
+                      >
+                        <ClipboardPaste className="h-3.5 w-3.5" />
+                        <span>Limpiar</span>
+                      </button>
+                    )}
+                </div>
+
+                {/* Alerta de URLs bloqueadas detectadas antes de guardar */}
+                {bulkDetection.blockedVideos.length > 0 && (
+                  <div className="rounded-xl border border-rose-500/45 bg-rose-500/10 p-4 space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex items-start gap-2 text-xs font-semibold text-rose-200">
+                        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                        <span>
+                          Se detectaron{" "}
+                          <strong>
+                            {bulkDetection.blockedVideos.length} video(s)
+                            bloqueado(s) por YouTube
+                          </strong>{" "}
+                          (afectan {bulkDetection.blockedRowsCount} fila(s) del
+                          texto pegado). Esos enlaces no se pueden reproducir
+                          incrustados.
+                        </span>
+                      </div>
+                    </div>
+
+                    <ul className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                      {bulkDetection.blockedVideos.map(
+                        ({ youtubeId, rowsCount, result }) => (
+                          <li
+                            key={youtubeId}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/25 bg-slate-950/75 px-3 py-2 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <span className="font-mono font-bold text-rose-300">
+                                {youtubeId}
+                              </span>
+                              <span className="text-slate-300">
+                                {result.reason ??
+                                  "Bloqueado para inserción externa"}
+                              </span>
+                              {result.errorCode && (
+                                <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
+                                  Error {result.errorCode}
+                                </span>
+                              )}
+                            </div>
+                            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
+                              {rowsCount} fila(s)
+                            </span>
+                          </li>
+                        )
+                      )}
+                    </ul>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleRemoveBlockedFromBulkText}
+                        disabled={isImportingBulk || isCheckingBulkEmbeds}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/20 px-3.5 py-2 text-xs font-bold text-rose-100 transition hover:bg-rose-500/30 disabled:opacity-45"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Quitar bloqueadas del texto</span>
+                      </button>
+
+                      {bulkDetection.newValidUrls > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleBulkImportWithAi({ skipBlocked: true })
+                          }
+                          disabled={isImportingBulk || isCheckingBulkEmbeds}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-45"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>
+                            Registrar solo las {bulkDetection.newValidUrls}{" "}
+                            válida(s) con IA
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Confirmación rápida si se probaron todos los videos y ninguno está bloqueado */}
+                {bulkDetection.uniqueVideoIds.length > 0 &&
+                  bulkDetection.blockedVideos.length === 0 &&
+                  bulkDetection.checkedOkVideos ===
+                    bulkDetection.uniqueVideoIds.length &&
+                  !bulkImportResult && (
+                    <div className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs font-semibold text-emerald-200">
+                      <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+                      <span>
+                        Todos los videos verificados (
+                        {bulkDetection.checkedOkVideos}/
+                        {bulkDetection.uniqueVideoIds.length}) permiten
+                        reproducción incrustada en YouTube.
+                      </span>
+                    </div>
+                  )}
+
+                {/* Resultado de la importación con IA */}
+                {bulkImportResult && (
+                  <div
+                    className={`rounded-xl border p-4 space-y-3 ${
+                      bulkImportResult.type === "error"
+                        ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                        : "border-emerald-500/40 bg-emerald-500/10 text-emerald-100"
+                    }`}
+                  >
+                    <div className="flex items-start gap-2 text-xs font-semibold">
+                      {bulkImportResult.type === "success" && (
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                      )}
+                      <span>{bulkImportResult.message}</span>
+                    </div>
+
+                    {bulkImportResult.added &&
+                      bulkImportResult.added.length > 0 && (
+                        <ul className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                          {bulkImportResult.added.map((song) => (
+                            <li
+                              key={song.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/20 bg-slate-950/70 px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0 truncate">
+                                <span className="font-semibold text-white">
+                                  {song.title}
+                                </span>{" "}
+                                <span className="text-slate-400">
+                                  — {song.artist}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                  {GENRE_LABELS[song.genre]}
+                                </span>
+                                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-slate-200 tabular-nums">
+                                  E{song.energy}
+                                </span>
+                                {(song.startSeconds > 0 ||
+                                  song.endSeconds !== undefined) && (
+                                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
+                                    {formatStartSeconds(song.startSeconds)}→
+                                    {song.endSeconds !== undefined
+                                      ? formatStartSeconds(song.endSeconds)
+                                      : "fin"}
+                                  </span>
+                                )}
+                                <span className="text-[10px] text-slate-400">
+                                  {MOMENT_LABELS[song.moment]}
+                                </span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+
+                    {bulkImportResult.duplicates &&
+                      bulkImportResult.duplicates.length > 0 && (
+                        <p className="text-[11px] text-slate-300/90">
+                          Omitidas por duplicadas:{" "}
+                          {bulkImportResult.duplicates
+                            .slice(0, 5)
+                            .map((d) => d.existingTitle)
+                            .join(", ")}
+                          {bulkImportResult.duplicates.length > 5
+                            ? ` y ${bulkImportResult.duplicates.length - 5} más`
+                            : ""}
+                          .
+                        </p>
+                      )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {/* URL */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="tab-new-song-url"
+                      className="text-xs font-semibold text-slate-200"
+                    >
+                      URL de YouTube / YouTube Music
+                    </label>
+                    {newSongUrl.trim().length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                            extractedNewSongId
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-rose-500/15 text-rose-300"
+                          }`}
+                        >
+                          {extractedNewSongId
+                            ? extractedNewSongStart > 0
+                              ? `ID extraído: ${extractedNewSongId} • inicio ${formatStartSeconds(extractedNewSongStart)}`
+                              : `ID extraído: ${extractedNewSongId}`
+                            : "URL no reconocida"}
+                        </span>
+                        {extractedNewSongId && (
+                          <button
+                            type="button"
+                            disabled={isCheckingManualUrl}
+                            onClick={() => void handleVerifyManualUrl()}
+                            className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
+                          >
+                            {isCheckingManualUrl ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <ShieldCheck className="h-3 w-3" />
+                            )}
+                            <span>
+                              {isCheckingManualUrl
+                                ? "Probando..."
+                                : "Probar bloqueo"}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <input
+                    id="tab-new-song-url"
+                    type="url"
+                    value={newSongUrl}
+                    onChange={(e) => {
+                      setNewSongUrl(e.target.value);
+                      setAddSongFeedback(null);
+                      setManualUrlCheck(null);
+                    }}
+                    placeholder="https://music.youtube.com/watch?v=... o https://youtu.be/..."
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  />
+                  {manualUrlCheck &&
+                    manualUrlCheck.youtubeId === extractedNewSongId && (
+                      <p
+                        className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                          manualUrlCheck.status === "ok"
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                            : manualUrlCheck.status === "blocked"
+                            ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                            : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                        }`}
+                      >
+                        {manualUrlCheck.status === "ok" ? (
+                          <>
+                            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              Verificado: este enlace sí permite reproducción
+                              incrustada.
+                            </span>
+                          </>
+                        ) : manualUrlCheck.status === "blocked" ? (
+                          <>
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              Bloqueado por YouTube (
+                              {manualUrlCheck.reason ??
+                                "no permite inserción"}
+                              ). Busca otra versión.
+                            </span>
+                          </>
+                        ) : (
+                          <span>
+                            No se pudo confirmar ({manualUrlCheck.reason}).
+                          </span>
+                        )}
+                      </p>
+                    )}
+                </div>
+
+                {/* Título y Artista */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="tab-new-song-title"
+                      className="text-xs font-semibold text-slate-200"
+                    >
+                      Título de la canción
+                    </label>
+                    <input
+                      id="tab-new-song-title"
+                      type="text"
+                      value={newSongTitle}
+                      onChange={(e) => {
+                        setNewSongTitle(e.target.value);
+                        setAddSongFeedback(null);
+                      }}
+                      placeholder="Ej. Que Levante La Mano"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="tab-new-song-artist"
+                      className="text-xs font-semibold text-slate-200"
+                    >
+                      Artista o grupo
+                    </label>
+                    <input
+                      id="tab-new-song-artist"
+                      type="text"
+                      value={newSongArtist}
+                      onChange={(e) => {
+                        setNewSongArtist(e.target.value);
+                        setAddSongFeedback(null);
+                      }}
+                      placeholder="Ej. Grupo 5"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Género, Momento y Energía */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="tab-new-song-genre"
+                      className="text-xs font-semibold text-slate-200"
+                    >
+                      Género
+                    </label>
+                    <select
+                      id="tab-new-song-genre"
+                      value={newSongGenre}
+                      onChange={(e) => setNewSongGenre(e.target.value as Genre)}
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
+                    >
+                      {ALL_GENRES.map((g) => (
+                        <option key={g} value={g}>
+                          {GENRE_LABELS[g]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="tab-new-song-moment"
+                      className="text-xs font-semibold text-slate-200"
+                    >
+                      Momento de la fiesta
+                    </label>
+                    <select
+                      id="tab-new-song-moment"
+                      value={newSongMoment}
+                      onChange={(e) =>
+                        setNewSongMoment(e.target.value as PartyMoment)
+                      }
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
+                    >
+                      {ALL_MOMENTS.map((m) => (
+                        <option key={m} value={m}>
+                          {MOMENT_LABELS[m]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="tab-new-song-energy"
+                      className="text-xs font-semibold text-slate-200"
+                    >
+                      Energía (1 a 10)
+                    </label>
+                    <select
+                      id="tab-new-song-energy"
+                      value={newSongEnergy}
+                      onChange={(e) => setNewSongEnergy(Number(e.target.value))}
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
+                    >
+                      {Array.from({ length: 10 }, (_, idx) => idx + 1).map(
+                        (n) => (
+                          <option key={n} value={n}>
+                            Energía {n}/10
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </div>
+                </div>
+
+                {addSongFeedback && (
+                  <p
+                    className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${
+                      addSongFeedback.type === "error"
+                        ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                        : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    }`}
+                  >
+                    {addSongFeedback.message}
+                  </p>
+                )}
+
+                {/* Botones */}
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handleAddSongSubmit(false)}
+                    className="inline-flex flex-1 min-w-[180px] items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-950 px-5 py-3 text-sm font-semibold text-slate-100 transition hover:border-emerald-500/50 hover:text-emerald-200"
+                  >
+                    <PlusCircle className="h-4 w-4 text-emerald-400" />
+                    <span>Agregar al catálogo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddSongSubmit(true)}
+                    className="inline-flex flex-1 min-w-[180px] items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400"
+                  >
+                    <Play className="h-4 w-4 fill-current" />
+                    <span>Agregar y poner siguiente</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Catálogo completo (las 15 canciones base + agregadas, todas editables/reemplazables) */}
@@ -2534,18 +3848,105 @@ export default function HomePage() {
                   reemplazar la URL, editar datos o eliminar cualquiera.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  cancelEditingSong();
-                  restoreDefaultCatalog();
-                }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-300 transition hover:border-amber-500/50 hover:text-amber-200"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>Restaurar 15 originales</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={backupFileInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0] ?? null;
+                    void handleImportCatalogFile(file);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={isCheckingCatalog || catalog.length === 0}
+                  onClick={() => void handleVerifyCatalogUrls()}
+                  title="Probar en silencio todos los videos del catálogo para detectar bloqueados antes de la fiesta"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {isCheckingCatalog ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>
+                        Probando
+                        {catalogCheckProgress
+                          ? ` (${catalogCheckProgress.completed}/${catalogCheckProgress.total})`
+                          : "..."}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>Probar catálogo</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportCatalogJson}
+                  title="Descargar respaldo JSON para llevar tu catálogo a otra laptop"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/20"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Exportar JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => backupFileInputRef.current?.click()}
+                  title="Cargar un respaldo JSON exportado desde otra máquina"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-200"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Cargar JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelEditingSong();
+                    restoreDefaultCatalog();
+                    setBackupFeedback(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-300 transition hover:border-amber-500/50 hover:text-amber-200"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Restaurar 15 originales</span>
+                </button>
+              </div>
             </div>
+
+            {backupFeedback && (
+              <p
+                className={`rounded-xl border px-3.5 py-2 text-xs font-medium ${
+                  backupFeedback.type === "error"
+                    ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                }`}
+              >
+                {backupFeedback.message}
+              </p>
+            )}
+
+            {failedIds.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+                <span>
+                  <strong>{failedIds.length} pista(s)</strong> fueron bloqueadas
+                  por YouTube para inserción externa (derechos de autor) y se
+                  saltarán automáticamente. Puedes reemplazar sus URLs o
+                  eliminarlas.
+                </span>
+                <button
+                  type="button"
+                  onClick={removeFailedSongs}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1.5 text-xs font-bold text-rose-100 transition hover:bg-rose-500/30"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Eliminar bloqueadas ({failedIds.length})</span>
+                </button>
+              </div>
+            )}
 
             {/* Buscador + filtros de género */}
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -2600,6 +4001,13 @@ export default function HomePage() {
                   const isCurrentlyPlaying = currentSong?.id === song.id;
                   const hasAlreadyPlayed =
                     !isCurrentlyPlaying && playedIds.includes(song.id);
+                  const isBlockedVideo = failedIds.includes(song.id);
+                  const effectiveEndSeconds = resolveSongEndSeconds(
+                    song,
+                    catalog
+                  );
+                  const isMixSegment =
+                    song.startSeconds > 0 || effectiveEndSeconds !== null;
 
                   return (
                     <li
@@ -2637,7 +4045,15 @@ export default function HomePage() {
                             type="url"
                             value={editSongUrl}
                             onChange={(e) => {
-                              setEditSongUrl(e.target.value);
+                              const nextUrl = e.target.value;
+                              setEditSongUrl(nextUrl);
+                              const detectedStart =
+                                extractYouTubeStartSeconds(nextUrl);
+                              if (detectedStart > 0) {
+                                setEditSongStartInput(
+                                  formatStartSeconds(detectedStart)
+                                );
+                              }
                               setEditFeedback(null);
                             }}
                             placeholder="Nueva URL de YouTube / YouTube Music / youtu.be"
@@ -2713,6 +4129,40 @@ export default function HomePage() {
                             </select>
                           </div>
 
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2">
+                              <label className="text-[11px] font-medium text-slate-300">
+                                Inicio (mm:ss o seg):
+                              </label>
+                              <input
+                                type="text"
+                                value={editSongStartInput}
+                                onChange={(e) => {
+                                  setEditSongStartInput(e.target.value);
+                                  setEditFeedback(null);
+                                }}
+                                placeholder="Ej. 0:00 o 3:18"
+                                className="w-32 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white tabular-nums placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2">
+                              <label className="text-[11px] font-medium text-slate-300">
+                                Fin de corte (opcional):
+                              </label>
+                              <input
+                                type="text"
+                                value={editSongEndInput}
+                                onChange={(e) => {
+                                  setEditSongEndInput(e.target.value);
+                                  setEditFeedback(null);
+                                }}
+                                placeholder="Ej. 4:49 o vacío = fin"
+                                className="w-32 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white tabular-nums placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+
                           {editFeedback && (
                             <p className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300">
                               {editFeedback}
@@ -2756,6 +4206,14 @@ export default function HomePage() {
                                   Sonando
                                 </span>
                               )}
+                              {isBlockedVideo && (
+                                <span
+                                  title="El propietario en YouTube bloqueó la reproducción incrustada de este video. Reemplaza la URL por otra versión."
+                                  className="rounded-full bg-rose-500/20 border border-rose-500/40 px-2 py-0.5 text-[10px] font-bold text-rose-300"
+                                >
+                                  Bloqueado por YouTube
+                                </span>
+                              )}
                               {hasAlreadyPlayed && (
                                 <span
                                   title="Ya sonó en esta fiesta (no se repetirá hasta reiniciar sesión)"
@@ -2782,6 +4240,21 @@ export default function HomePage() {
                               <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] font-bold text-slate-200 tabular-nums">
                                 E{song.energy}/10
                               </span>
+                              {isMixSegment && (
+                                <span
+                                  title={
+                                    effectiveEndSeconds !== null
+                                      ? `Segmento independiente: inicia en ${formatStartSeconds(song.startSeconds)} y mezcla a la siguiente al llegar a ${formatStartSeconds(effectiveEndSeconds)}`
+                                      : `Inicia en ${formatStartSeconds(song.startSeconds)} hasta el final del video`
+                                  }
+                                  className="rounded bg-sky-500/15 border border-sky-500/30 px-2 py-0.5 text-[11px] font-semibold text-sky-300 tabular-nums"
+                                >
+                                  {formatStartSeconds(song.startSeconds)} →{" "}
+                                  {effectiveEndSeconds !== null
+                                    ? formatStartSeconds(effectiveEndSeconds)
+                                    : "fin"}
+                                </span>
+                              )}
                               <span className="text-[11px] text-slate-500">
                                 {MOMENT_LABELS[song.moment]}
                               </span>
@@ -2915,8 +4388,9 @@ export default function HomePage() {
                     Contexto Personalizado del Locutor
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Estilo peruano pícaro con sarcasmo blanco — usa estos datos
-                    para improvisar saludos y bromas en vivo
+                    Estilo peruano bien coloquial, irónico y chacotero de casa
+                    (inspirado en Jorge Luna) — cruza estos datos con lo que ve
+                    en la sala sin sonar formal ni repetir muletillas
                   </p>
                 </div>
               </div>
@@ -3156,10 +4630,22 @@ export default function HomePage() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
-              <p className="text-[11px] text-slate-400">
-                Habla automáticamente al cerrar el veredicto 3/3 o al cambiar de
-                ritmo.
-              </p>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                <span>
+                  Habla automáticamente en:{" "}
+                  <strong className="text-emerald-300">
+                    {voiceCaptureSummary}
+                  </strong>
+                  .
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("configuracion")}
+                  className="text-emerald-300 underline underline-offset-2 hover:text-emerald-200"
+                >
+                  Cambiar en Configuración
+                </button>
+              </div>
 
               <div className="flex items-center gap-2">
                 {isVoiceSpeaking || isVoiceLoading ? (
@@ -3182,7 +4668,9 @@ export default function HomePage() {
                     type="button"
                     onClick={() =>
                       void speakDjLine(
-                        lastVibe?.djComment || SAMPLE_PERUVIAN_LINE,
+                        lastVibe?.djComment?.trim() ||
+                          lastSpokenScript?.comment ||
+                          SAMPLE_PERUVIAN_LINE,
                         { force: true, energyHint: targetEnergy }
                       )
                     }
@@ -3226,14 +4714,14 @@ export default function HomePage() {
               </button>
             </div>
 
-            {lastVibe ? (
+            {lastSpokenScript ? (
               <div className="space-y-2">
                 <p className="text-base font-semibold italic text-white leading-relaxed">
-                  &ldquo;{lastVibe.djComment}&rdquo;
+                  &ldquo;{lastSpokenScript.comment}&rdquo;
                 </p>
                 <p className="text-xs text-slate-400">
-                  Basado en: {lastVibe.vibeSummary} (
-                  {formatAnalysisTime(lastVibe.timestamp)})
+                  Basado en: {lastSpokenScript.summary} (
+                  {formatAnalysisTime(lastSpokenScript.timestamp)})
                 </p>
               </div>
             ) : (
@@ -3243,6 +4731,604 @@ export default function HomePage() {
                 <strong className="text-white">Probar locutor con foto/cámara</strong>.
               </p>
             )}
+          </div>
+        </section>
+      )}
+
+      {/* PESTAÑA 4: CONFIGURACIÓN DEL SISTEMA */}
+      {activeTab === "configuracion" && (
+        <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-5 p-4 sm:p-6">
+          {/* Barra compacta de reproducción en vivo */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <span
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                  isPlaying ? "bg-emerald-400 animate-pulse" : "bg-slate-500"
+                }`}
+              />
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+                  {directorStatusLabel}
+                </p>
+                <p className="truncate text-sm font-semibold text-white">
+                  {currentSong
+                    ? `${currentSong.title} — ${currentSong.artist}`
+                    : "Sin pista seleccionada"}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleTogglePlay}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
+              >
+                {isPlaying ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5 fill-current" />
+                    <span>Pausar</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <span>Reproducir</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("cabina")}
+                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-emerald-300 transition hover:border-emerald-500/50"
+              >
+                Volver a Cabina
+              </button>
+            </div>
+          </div>
+
+          {/* Tarjeta principal: Cronograma de capturas del Director DJ IA */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 sm:p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-white">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+                  <Clock className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold uppercase tracking-wider">
+                    Tiempos de Captura — Director DJ IA
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Define en qué segundo de cada canción se toman las 3 fotos
+                    de análisis y el veredicto final (guardado automático)
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  handleCaptureScheduleChange(
+                    DEFAULT_CAPTURE_SCHEDULE,
+                    "Tiempos de captura restaurados a valores originales"
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-300 transition hover:border-amber-500/50 hover:text-amber-200"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Restaurar 0:15 → 1:00 → 2:00</span>
+              </button>
+            </div>
+
+            {/* Vista visual del cronograma activo */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                    Foto 1/3 • Inicio
+                  </span>
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-bold text-emerald-300 tabular-nums">
+                    {formatScheduleMark(captureSchedule.capture1Sec)}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Espera{" "}
+                  <strong className="text-slate-200 tabular-nums">
+                    {captureSchedule.capture1Sec}s
+                  </strong>{" "}
+                  desde que arranca la pista (nunca corta la canción).
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                    Foto 2/3 • Seguimiento
+                  </span>
+                  <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-xs font-bold text-sky-300 tabular-nums">
+                    {formatScheduleMark(captureSchedule.capture2Sec)}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Espera{" "}
+                  <strong className="text-slate-200 tabular-nums">
+                    +{captureSchedule.capture2Sec - captureSchedule.capture1Sec}s
+                  </strong>{" "}
+                  tras la Foto 1 (sigue sonando).
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-amber-500/30 bg-amber-950/15 p-3.5 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                    Foto 3/3 • Veredicto
+                  </span>
+                  <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs font-bold text-amber-200 tabular-nums">
+                    {formatScheduleMark(captureSchedule.capture3Sec)}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Espera{" "}
+                  <strong className="text-slate-200 tabular-nums">
+                    +{captureSchedule.capture3Sec - captureSchedule.capture2Sec}s
+                  </strong>{" "}
+                  tras la Foto 2 (decide si mantiene o cambia).
+                </p>
+              </div>
+            </div>
+
+            {/* Preajustes rápidos */}
+            <div className="space-y-2">
+              <span className="block text-xs font-semibold text-slate-200">
+                Preajustes rápidos
+              </span>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                {CAPTURE_SCHEDULE_PRESETS.map((preset) => {
+                  const isActive =
+                    captureSchedule.capture1Sec ===
+                      preset.schedule.capture1Sec &&
+                    captureSchedule.capture2Sec ===
+                      preset.schedule.capture2Sec &&
+                    captureSchedule.capture3Sec ===
+                      preset.schedule.capture3Sec;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        handleCaptureScheduleChange(
+                          preset.schedule,
+                          `Preajuste aplicado: ${preset.label}`
+                        )
+                      }
+                      className={`rounded-xl border p-3 text-left transition ${
+                        isActive
+                          ? "border-emerald-400 bg-emerald-500/15 text-white"
+                          : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700"
+                      }`}
+                    >
+                      <p className="text-xs font-bold">{preset.label}</p>
+                      <p className="mt-0.5 text-[11px] font-semibold text-emerald-300 tabular-nums">
+                        {formatScheduleRange(preset.schedule)}
+                      </p>
+                      <p className="mt-1 text-[10px] text-slate-400">
+                        {preset.desc}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Controles manuales precisos por cada captura */}
+            <div className="space-y-4 border-t border-slate-800/80 pt-4">
+              <span className="block text-xs font-semibold text-slate-200">
+                Ajuste manual personalizado (en segundos acumulados desde el
+                inicio de la canción)
+              </span>
+
+              {/* Foto 1 */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="cfg-capture-1"
+                    className="text-xs font-semibold text-slate-200"
+                  >
+                    Foto 1/3 (Primera lectura)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="cfg-capture-1"
+                      type="number"
+                      min={5}
+                      max={300}
+                      value={captureSchedule.capture1Sec}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          handleCaptureScheduleChange({ capture1Sec: val });
+                        }
+                      }}
+                      className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-right text-xs font-bold text-white tabular-nums focus:border-emerald-500 focus:outline-none"
+                    />
+                    <span className="text-xs text-slate-400">seg</span>
+                    <span className="w-12 text-right text-xs font-bold text-emerald-300 tabular-nums">
+                      ({formatScheduleMark(captureSchedule.capture1Sec)})
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={5}
+                  max={120}
+                  step={5}
+                  value={Math.min(120, captureSchedule.capture1Sec)}
+                  onChange={(e) =>
+                    handleCaptureScheduleChange({
+                      capture1Sec: Number(e.target.value),
+                    })
+                  }
+                  className="dj-slider w-full"
+                />
+              </div>
+
+              {/* Foto 2 */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="cfg-capture-2"
+                    className="text-xs font-semibold text-slate-200"
+                  >
+                    Foto 2/3 (Seguimiento — mínimo{" "}
+                    {captureSchedule.capture1Sec + 5}s)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="cfg-capture-2"
+                      type="number"
+                      min={captureSchedule.capture1Sec + 5}
+                      max={480}
+                      value={captureSchedule.capture2Sec}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          handleCaptureScheduleChange({ capture2Sec: val });
+                        }
+                      }}
+                      className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-right text-xs font-bold text-white tabular-nums focus:border-emerald-500 focus:outline-none"
+                    />
+                    <span className="text-xs text-slate-400">seg</span>
+                    <span className="w-12 text-right text-xs font-bold text-sky-300 tabular-nums">
+                      ({formatScheduleMark(captureSchedule.capture2Sec)})
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={captureSchedule.capture1Sec + 5}
+                  max={240}
+                  step={5}
+                  value={Math.min(240, captureSchedule.capture2Sec)}
+                  onChange={(e) =>
+                    handleCaptureScheduleChange({
+                      capture2Sec: Number(e.target.value),
+                    })
+                  }
+                  className="dj-slider w-full"
+                />
+              </div>
+
+              {/* Foto 3 */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="cfg-capture-3"
+                    className="text-xs font-semibold text-slate-200"
+                  >
+                    Foto 3/3 (Veredicto — mínimo{" "}
+                    {captureSchedule.capture2Sec + 5}s)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="cfg-capture-3"
+                      type="number"
+                      min={captureSchedule.capture2Sec + 5}
+                      max={600}
+                      value={captureSchedule.capture3Sec}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          handleCaptureScheduleChange({ capture3Sec: val });
+                        }
+                      }}
+                      className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-right text-xs font-bold text-white tabular-nums focus:border-emerald-500 focus:outline-none"
+                    />
+                    <span className="text-xs text-slate-400">seg</span>
+                    <span className="w-12 text-right text-xs font-bold text-amber-300 tabular-nums">
+                      ({formatScheduleMark(captureSchedule.capture3Sec)})
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={captureSchedule.capture2Sec + 5}
+                  max={300}
+                  step={5}
+                  value={Math.min(300, captureSchedule.capture3Sec)}
+                  onChange={(e) =>
+                    handleCaptureScheduleChange({
+                      capture3Sec: Number(e.target.value),
+                    })
+                  }
+                  className="dj-slider w-full"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Tarjeta 2: ¿En qué capturas habla el Locutor IA? */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 sm:p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-white">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+                  <Mic className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold uppercase tracking-wider">
+                    Intervenciones del Locutor por Captura
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Elige en qué fotos genera frase y habla. En las capturas
+                    desactivadas la IA no genera texto del locutor para no
+                    gastar frases ni repetir bromas.
+                  </p>
+                </div>
+              </div>
+              <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-300">
+                Activo: {voiceCaptureSummary}
+              </span>
+            </div>
+
+            {/* 3 Toggles independientes por foto */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {(
+                [
+                  {
+                    key: "capture1" as const,
+                    label: "Foto 1/3",
+                    mark: formatScheduleMark(captureSchedule.capture1Sec),
+                    role: "Primera lectura",
+                  },
+                  {
+                    key: "capture2" as const,
+                    label: "Foto 2/3",
+                    mark: formatScheduleMark(captureSchedule.capture2Sec),
+                    role: "Seguimiento",
+                  },
+                  {
+                    key: "capture3" as const,
+                    label: "Foto 3/3 • Veredicto",
+                    mark: formatScheduleMark(captureSchedule.capture3Sec),
+                    role: "Decisión final",
+                  },
+                ] as const
+              ).map((item) => {
+                const active = voiceCaptureConfig[item.key];
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() =>
+                      handleVoiceCaptureConfigChange({ [item.key]: !active })
+                    }
+                    className={`rounded-xl border p-3.5 text-left transition ${
+                      active
+                        ? "border-emerald-400 bg-emerald-500/15 text-white shadow-sm"
+                        : "border-slate-800 bg-slate-950/75 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold">{item.label}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums ${
+                          active
+                            ? "bg-emerald-500/25 text-emerald-200"
+                            : "bg-slate-800 text-slate-500"
+                        }`}
+                      >
+                        {item.mark}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      {item.role}
+                    </p>
+                    <div className="mt-2.5 flex items-center gap-1.5 text-[11px] font-semibold">
+                      {active ? (
+                        <>
+                          <Mic className="h-3.5 w-3.5 text-emerald-400" />
+                          <span className="text-emerald-300">
+                            Genera frase y habla
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <MicOff className="h-3.5 w-3.5 text-slate-500" />
+                          <span className="text-slate-500">
+                            Silenciosa (sin texto)
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Preajustes rápidos en 1 clic */}
+            <div className="space-y-2">
+              <span className="block text-xs font-semibold text-slate-200">
+                Preajustes rápidos
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {VOICE_CAPTURE_PRESETS.map((preset) => {
+                  const isActive =
+                    voiceCaptureConfig.capture1 === preset.config.capture1 &&
+                    voiceCaptureConfig.capture2 === preset.config.capture2 &&
+                    voiceCaptureConfig.capture3 === preset.config.capture3;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      title={preset.desc}
+                      onClick={() =>
+                        handleVoiceCaptureConfigChange(
+                          preset.config,
+                          preset.label
+                        )
+                      }
+                      className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                        isActive
+                          ? "border-emerald-400 bg-emerald-500/20 text-white"
+                          : "border-slate-800 bg-slate-950/75 text-slate-300 hover:border-slate-700 hover:text-white"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Tarjeta 3: Rotación de Géneros (Tandas DJ) */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-white">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+                  <ListMusic className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold uppercase tracking-wider">
+                    Rotación de Géneros (Tandas DJ)
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Evita quedarse pegado en 1 o 2 ritmos: completa una tanda
+                    corta y rota automáticamente a los géneros pendientes con
+                    canciones disponibles (Cumbia, Salsa, Merengue, Chicha,
+                    etc.).
+                  </p>
+                </div>
+              </div>
+              <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-300 tabular-nums">
+                {genreTandaSize === 1
+                  ? "1 tema por género"
+                  : `Tandas de ${genreTandaSize} temas`}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {(
+                [
+                  {
+                    size: 1 as GenreTandaSize,
+                    label: "Cambiar cada canción (1)",
+                    desc: "Máxima variedad: rota a otro género en cada pista.",
+                  },
+                  {
+                    size: 2 as GenreTandaSize,
+                    label: "Tandas de 2 canciones",
+                    desc: "Recomendado: aprovecha la vibra 2 temas y rota a un ritmo fresco.",
+                  },
+                  {
+                    size: 3 as GenreTandaSize,
+                    label: "Tandas de 3 canciones",
+                    desc: "Bloques más largos por género antes de rotar.",
+                  },
+                ] as const
+              ).map((opt) => {
+                const active = genreTandaSize === opt.size;
+                return (
+                  <button
+                    key={opt.size}
+                    type="button"
+                    onClick={() => setGenreTandaSize(opt.size)}
+                    className={`rounded-xl border p-3.5 text-left transition ${
+                      active
+                        ? "border-emerald-400 bg-emerald-500/15 text-white shadow-sm"
+                        : "border-slate-800 bg-slate-950/75 text-slate-300 hover:border-slate-700 hover:text-white"
+                    }`}
+                  >
+                    <p className="text-xs font-bold">{opt.label}</p>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      {opt.desc}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Tarjeta secundaria: Mezcla y Transiciones DJ */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 sm:p-6 space-y-4">
+            <div className="flex items-center gap-2.5 text-white">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+                <SlidersHorizontal className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold uppercase tracking-wider">
+                  Mezcla y Transiciones DJ
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Ajusta la duración del crossfade entre pistas y el estilo de
+                  efectos de transición
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                <span className="block text-xs font-semibold text-slate-200">
+                  Duración del Crossfade
+                </span>
+                <div className="flex items-center gap-2">
+                  {CROSSFADE_OPTIONS_SEC.map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => setCrossfadeSeconds(sec)}
+                      className={`flex-1 rounded-lg border py-2 text-xs font-bold tabular-nums transition ${
+                        crossfadeSeconds === sec
+                          ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200"
+                          : "border-slate-800 bg-slate-900 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {sec} segundos
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                <span className="block text-xs font-semibold text-slate-200">
+                  Estilo de Transición DJ
+                </span>
+                <div className="flex items-center gap-2">
+                  {TRANSITION_STYLE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      title={opt.desc}
+                      onClick={() => setTransitionStyle(opt.id)}
+                      className={`flex-1 rounded-lg border py-2 text-xs font-bold transition ${
+                        transitionStyle === opt.id
+                          ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200"
+                          : "border-slate-800 bg-slate-900 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       )}

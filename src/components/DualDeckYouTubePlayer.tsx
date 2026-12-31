@@ -7,6 +7,7 @@ import {
   type TransitionStyle,
 } from "@/lib/djSfx";
 import {
+  getYouTubeTrackKey,
   loadYouTubeIframeAPI,
   type YTNamespace,
   type YTPlayerInstance,
@@ -23,7 +24,10 @@ export interface DualDeckStatus {
 
 export interface DualDeckYouTubePlayerProps {
   videoId: string;
+  startSeconds?: number;
+  endSeconds?: number | null;
   nextVideoId?: string | null;
+  nextStartSeconds?: number;
   volume: number; // 0 a 100
   isPlaying: boolean;
   crossfadeSeconds: number; // 4, 6, 8
@@ -84,7 +88,10 @@ function applyDeckVolume(player: YTPlayerInstance | null, vol: number): void {
 
 export function DualDeckYouTubePlayer({
   videoId,
+  startSeconds = 0,
+  endSeconds = null,
   nextVideoId = null,
+  nextStartSeconds = 0,
   volume,
   isPlaying,
   crossfadeSeconds,
@@ -114,18 +121,25 @@ export function DualDeckYouTubePlayer({
   const activeDeckRef = useRef<DeckId>("A");
   const isCrossfadingRef = useRef<boolean>(false);
   const crossfadeRafRef = useRef<number | null>(null);
+  const activeTrackKey = getYouTubeTrackKey(videoId, startSeconds);
+  const nextTrackKey = nextVideoId
+    ? getYouTubeTrackKey(nextVideoId, nextStartSeconds)
+    : null;
+
   const pendingIncomingRef = useRef<{
     seq: number;
     outgoing: DeckId;
     incoming: DeckId;
     videoId: string;
+    startSeconds: number;
+    trackKey: string;
     hint: TransitionHint;
     timeoutId: number | null;
     startedFade: boolean;
   } | null>(null);
   const transitionSeqRef = useRef<number>(0);
 
-  const startedVideoIdRef = useRef<string | null>(null);
+  const startedTrackKeyRef = useRef<string | null>(null);
   const naturalNextTriggeredForRef = useRef<string | null>(null);
   const lastErroredVideoRef = useRef<string | null>(null);
   const errorSkipTimerRef = useRef<number | null>(null);
@@ -136,7 +150,12 @@ export function DualDeckYouTubePlayer({
 
   // Refs sincronizadas con props y callbacks
   const videoIdRef = useRef<string>(videoId);
+  const startSecondsRef = useRef<number>(startSeconds);
+  const endSecondsRef = useRef<number | null>(endSeconds);
+  const activeTrackKeyRef = useRef<string>(activeTrackKey);
   const nextVideoIdRef = useRef<string | null>(nextVideoId);
+  const nextStartSecondsRef = useRef<number>(nextStartSeconds);
+  const nextTrackKeyRef = useRef<string | null>(nextTrackKey);
   const isPlayingRef = useRef<boolean>(isPlaying);
   const volumeRef = useRef<number>(clampVolume(volume));
   const crossfadeSecondsRef = useRef<number>(crossfadeSeconds);
@@ -150,7 +169,17 @@ export function DualDeckYouTubePlayer({
   const onReadyRef = useRef(onReady);
 
   videoIdRef.current = videoId;
+  startSecondsRef.current = Math.max(0, Math.floor(startSeconds || 0));
+  endSecondsRef.current =
+    typeof endSeconds === "number" &&
+    Number.isFinite(endSeconds) &&
+    endSeconds > startSecondsRef.current
+      ? Math.floor(endSeconds)
+      : null;
+  activeTrackKeyRef.current = activeTrackKey;
   nextVideoIdRef.current = nextVideoId;
+  nextStartSecondsRef.current = Math.max(0, Math.floor(nextStartSeconds || 0));
+  nextTrackKeyRef.current = nextTrackKey;
   isPlayingRef.current = isPlaying;
   volumeRef.current = clampVolume(volume);
   crossfadeSecondsRef.current = Math.max(2, Math.min(12, crossfadeSeconds));
@@ -193,20 +222,26 @@ export function DualDeckYouTubePlayer({
   };
 
   // Precargar la siguiente canción en el deck en espera (standby)
-  const cueNextOnStandby = (standby: DeckId, targetNextId: string | null) => {
+  const cueNextOnStandby = (
+    standby: DeckId,
+    targetNextId: string | null,
+    targetStartSeconds = 0
+  ) => {
     if (!targetNextId || isCrossfadingRef.current) return;
     const player = playersRef.current[standby];
     if (!player || !readyRef.current[standby]) return;
-    if (deckVideoRef.current[standby] === targetNextId) {
-      setPreloadedNextId(targetNextId);
+    const safeStart = Math.max(0, Math.floor(targetStartSeconds || 0));
+    const targetKey = getYouTubeTrackKey(targetNextId, safeStart);
+    if (deckVideoRef.current[standby] === targetKey) {
+      setPreloadedNextId(targetKey);
       return;
     }
 
     try {
       applyDeckVolume(player, 0);
-      player.cueVideoById(targetNextId);
-      deckVideoRef.current[standby] = targetNextId;
-      setPreloadedNextId(targetNextId);
+      player.cueVideoById({ videoId: targetNextId, startSeconds: safeStart });
+      deckVideoRef.current[standby] = targetKey;
+      setPreloadedNextId(targetKey);
     } catch {
       // Ignorar si standby está en transición
     }
@@ -228,9 +263,9 @@ export function DualDeckYouTubePlayer({
     if (!incomingPlayer) return;
 
     // Notificar inicio real de la nueva canción al Director DJ
-    if (startedVideoIdRef.current !== pending.videoId) {
-      startedVideoIdRef.current = pending.videoId;
-      onTrackStartedRef.current?.(pending.videoId);
+    if (startedTrackKeyRef.current !== pending.trackKey) {
+      startedTrackKeyRef.current = pending.trackKey;
+      onTrackStartedRef.current?.(pending.trackKey);
     }
 
     isCrossfadingRef.current = true;
@@ -300,7 +335,11 @@ export function DualDeckYouTubePlayer({
         setCrossfadeProgress(0);
 
         // Precargar automáticamente la próxima canción en el deck que acaba de quedar libre
-        cueNextOnStandby(finishedOutgoing, nextVideoIdRef.current);
+        cueNextOnStandby(
+          finishedOutgoing,
+          nextVideoIdRef.current,
+          nextStartSecondsRef.current
+        );
       }
     };
 
@@ -326,7 +365,8 @@ export function DualDeckYouTubePlayer({
       YT: YTNamespace,
       deck: DeckId,
       container: HTMLDivElement,
-      initialVideo: string
+      initialVideo: string,
+      initialStartSeconds: number
     ) => {
       container.innerHTML = "";
       const mountNode = document.createElement("div");
@@ -334,7 +374,11 @@ export function DualDeckYouTubePlayer({
       mountNode.style.height = "100%";
       container.appendChild(mountNode);
 
-      deckVideoRef.current[deck] = initialVideo;
+      const safeInitStart = Math.max(0, Math.floor(initialStartSeconds || 0));
+      deckVideoRef.current[deck] = getYouTubeTrackKey(
+        initialVideo,
+        safeInitStart
+      );
 
       const player = new YT.Player(mountNode, {
         videoId: initialVideo,
@@ -348,6 +392,7 @@ export function DualDeckYouTubePlayer({
           playsinline: 1,
           enablejsapi: 1,
           iv_load_policy: 3,
+          start: safeInitStart > 0 ? safeInitStart : undefined,
           origin: window.location.origin,
         },
         events: {
@@ -359,13 +404,19 @@ export function DualDeckYouTubePlayer({
               applyDeckVolume(event.target, volumeRef.current);
               if (
                 videoIdRef.current &&
-                videoIdRef.current !== deckVideoRef.current[deck]
+                activeTrackKeyRef.current !== deckVideoRef.current[deck]
               ) {
-                deckVideoRef.current[deck] = videoIdRef.current;
+                deckVideoRef.current[deck] = activeTrackKeyRef.current;
                 if (isPlayingRef.current) {
-                  event.target.loadVideoById(videoIdRef.current);
+                  event.target.loadVideoById({
+                    videoId: videoIdRef.current,
+                    startSeconds: startSecondsRef.current,
+                  });
                 } else {
-                  event.target.cueVideoById(videoIdRef.current);
+                  event.target.cueVideoById({
+                    videoId: videoIdRef.current,
+                    startSeconds: startSecondsRef.current,
+                  });
                 }
               } else if (isPlayingRef.current) {
                 event.target.playVideo();
@@ -374,7 +425,11 @@ export function DualDeckYouTubePlayer({
               // Deck en espera arranca silenciado con la próxima canción precargada
               applyDeckVolume(event.target, 0);
               if (nextVideoIdRef.current) {
-                cueNextOnStandby(deck, nextVideoIdRef.current);
+                cueNextOnStandby(
+                  deck,
+                  nextVideoIdRef.current,
+                  nextStartSecondsRef.current
+                );
               }
             }
 
@@ -397,19 +452,25 @@ export function DualDeckYouTubePlayer({
               return;
             }
 
+            // Si este deck es el OUTGOING saliendo en crossfade, ignorar por completo su ENDED/PAUSED
+            // para evitar que el fin natural de la canción saliente dispare un salto falso en la entrante
+            if (pending && pending.outgoing === deck) {
+              return;
+            }
+
             // Ignorar eventos del deck standby cuando no está en transición
             if (deck !== activeDeckRef.current) {
               return;
             }
 
             if (state === YT.PlayerState.ENDED) {
-              const currentId = videoIdRef.current;
+              const currentKey = activeTrackKeyRef.current;
               if (
-                currentId &&
-                naturalNextTriggeredForRef.current !== currentId
+                currentKey &&
+                naturalNextTriggeredForRef.current !== currentKey
               ) {
-                naturalNextTriggeredForRef.current = currentId;
-                startedVideoIdRef.current = null;
+                naturalNextTriggeredForRef.current = currentKey;
+                startedTrackKeyRef.current = null;
                 onRequestNaturalNextRef.current();
               }
             } else if (state === YT.PlayerState.PLAYING) {
@@ -417,10 +478,10 @@ export function DualDeckYouTubePlayer({
                 applyDeckVolume(event.target, volumeRef.current);
               }
 
-              const currentId = videoIdRef.current;
-              if (currentId && startedVideoIdRef.current !== currentId) {
-                startedVideoIdRef.current = currentId;
-                onTrackStartedRef.current?.(currentId);
+              const currentKey = activeTrackKeyRef.current;
+              if (currentKey && startedTrackKeyRef.current !== currentKey) {
+                startedTrackKeyRef.current = currentKey;
+                onTrackStartedRef.current?.(currentKey);
               }
 
               if (!isPlayingRef.current) {
@@ -442,14 +503,19 @@ export function DualDeckYouTubePlayer({
             // Caso 1: Falló el deck entrante durante una transición -> abortar cruce y auto-skip
             if (pending && pending.incoming === deck) {
               const failedId = pending.videoId;
+              const failedKey = pending.trackKey;
+              const outgoingPlayer = playersRef.current[pending.outgoing];
               cancelCrossfadeTimers();
               pendingIncomingRef.current = null;
               isCrossfadingRef.current = false;
               setIsCrossfading(false);
               setCrossfadeProgress(0);
+              if (outgoingPlayer) {
+                applyDeckVolume(outgoingPlayer, volumeRef.current);
+              }
 
-              if (lastErroredVideoRef.current === failedId) return;
-              lastErroredVideoRef.current = failedId;
+              if (lastErroredVideoRef.current === failedKey) return;
+              lastErroredVideoRef.current = failedKey;
               clearErrorTimer();
 
               const reason = getErrorReason(code);
@@ -461,11 +527,17 @@ export function DualDeckYouTubePlayer({
               return;
             }
 
+            // Ignorar errores del deck saliente mientras termina de desvanecerse
+            if (pending && pending.outgoing === deck) {
+              return;
+            }
+
             // Caso 2: Falló el deck activo -> auto-skip rápido (< 1s)
             if (deck === activeDeckRef.current) {
               const failedId = videoIdRef.current;
-              if (lastErroredVideoRef.current === failedId) return;
-              lastErroredVideoRef.current = failedId;
+              const failedKey = activeTrackKeyRef.current;
+              if (lastErroredVideoRef.current === failedKey) return;
+              lastErroredVideoRef.current = failedKey;
               clearErrorTimer();
 
               const reason = getErrorReason(code);
@@ -487,9 +559,13 @@ export function DualDeckYouTubePlayer({
       .then((YT) => {
         if (cancelled || !containerARef.current || !containerBRef.current) return;
         const initA = videoIdRef.current;
+        const initStartA = startSecondsRef.current;
         const initB = nextVideoIdRef.current || videoIdRef.current;
-        createDeckPlayer(YT, "A", containerARef.current, initA);
-        createDeckPlayer(YT, "B", containerBRef.current, initB);
+        const initStartB = nextVideoIdRef.current
+          ? nextStartSecondsRef.current
+          : startSecondsRef.current;
+        createDeckPlayer(YT, "A", containerARef.current, initA, initStartA);
+        createDeckPlayer(YT, "B", containerBRef.current, initB, initStartB);
       })
       .catch(() => {
         if (!cancelled) {
@@ -527,22 +603,24 @@ export function DualDeckYouTubePlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Reaccionar a cambios de videoId: dispara Crossfade Equal-Power si está reproduciendo
+  // Reaccionar a cambios de videoId o startSeconds: dispara Crossfade Equal-Power si está reproduciendo
   useEffect(() => {
     if (!videoId) return;
 
+    const safeStart = Math.max(0, Math.floor(startSeconds || 0));
+    const targetTrackKey = getYouTubeTrackKey(videoId, safeStart);
     const currentActive = activeDeckRef.current;
     const activePlayer = playersRef.current[currentActive];
     if (!activePlayer || !readyRef.current[currentActive]) return;
 
-    // Ya estamos reproduciendo o transicionando hacia este video
+    // Ya estamos reproduciendo o transicionando hacia esta pista exacta (videoId + startSeconds)
     if (
       !pendingIncomingRef.current &&
-      deckVideoRef.current[currentActive] === videoId
+      deckVideoRef.current[currentActive] === targetTrackKey
     ) {
       return;
     }
-    if (pendingIncomingRef.current?.videoId === videoId) {
+    if (pendingIncomingRef.current?.trackKey === targetTrackKey) {
       return;
     }
 
@@ -560,10 +638,10 @@ export function DualDeckYouTubePlayer({
       isCrossfadingRef.current = false;
       setIsCrossfading(false);
       setCrossfadeProgress(0);
-      startedVideoIdRef.current = null;
-      deckVideoRef.current[currentActive] = videoId;
+      startedTrackKeyRef.current = null;
+      deckVideoRef.current[currentActive] = targetTrackKey;
       try {
-        activePlayer.cueVideoById(videoId);
+        activePlayer.cueVideoById({ videoId, startSeconds: safeStart });
         applyDeckVolume(activePlayer, volumeRef.current);
       } catch {
         // Ignorar
@@ -576,10 +654,10 @@ export function DualDeckYouTubePlayer({
 
     // Si el segundo deck aún no está listo, fallback limpio en el deck activo
     if (!incomingPlayer || !readyRef.current[incoming]) {
-      startedVideoIdRef.current = null;
-      deckVideoRef.current[currentActive] = videoId;
+      startedTrackKeyRef.current = null;
+      deckVideoRef.current[currentActive] = targetTrackKey;
       try {
-        activePlayer.loadVideoById(videoId);
+        activePlayer.loadVideoById({ videoId, startSeconds: safeStart });
         applyDeckVolume(activePlayer, volumeRef.current);
       } catch {
         // Ignorar
@@ -609,6 +687,8 @@ export function DualDeckYouTubePlayer({
       outgoing: currentActive,
       incoming,
       videoId,
+      startSeconds: safeStart,
+      trackKey: targetTrackKey,
       hint: transitionHintRef.current,
       timeoutId: null,
       startedFade: false,
@@ -618,12 +698,12 @@ export function DualDeckYouTubePlayer({
     // (El deck saliente sigue sonando mientras el entrante termina de hacer buffering)
     applyDeckVolume(incomingPlayer, 0);
     try {
-      if (deckVideoRef.current[incoming] === videoId) {
-        incomingPlayer.seekTo(0, true);
+      if (deckVideoRef.current[incoming] === targetTrackKey) {
+        incomingPlayer.seekTo(safeStart, true);
         incomingPlayer.playVideo();
       } else {
-        deckVideoRef.current[incoming] = videoId;
-        incomingPlayer.loadVideoById(videoId);
+        deckVideoRef.current[incoming] = targetTrackKey;
+        incomingPlayer.loadVideoById({ videoId, startSeconds: safeStart });
       }
     } catch {
       // Si falla, el timeout o onError resolverán
@@ -636,7 +716,7 @@ export function DualDeckYouTubePlayer({
       }
     }, INCOMING_BUFFER_TIMEOUT_MS);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [videoId]);
+  }, [videoId, startSeconds]);
 
   // Precargar la próxima canción en el deck en espera cuando cambia queue[0]
   useEffect(() => {
@@ -644,8 +724,8 @@ export function DualDeckYouTubePlayer({
       return;
     }
     const standby = otherDeck(activeDeckRef.current);
-    cueNextOnStandby(standby, nextVideoId);
-  }, [nextVideoId, activeDeck, isCrossfading]);
+    cueNextOnStandby(standby, nextVideoId, nextStartSeconds);
+  }, [nextVideoId, nextStartSeconds, activeDeck, isCrossfading]);
 
   // Monitor de final de pista: inicia el Crossfade automático antes de que termine la canción
   useEffect(() => {
@@ -657,6 +737,9 @@ export function DualDeckYouTubePlayer({
       const currentActive = activeDeckRef.current;
       const player = playersRef.current[currentActive];
       if (!player || !readyRef.current[currentActive]) return;
+      if (deckVideoRef.current[currentActive] !== activeTrackKeyRef.current) {
+        return;
+      }
 
       try {
         const state = player.getPlayerState();
@@ -664,19 +747,48 @@ export function DualDeckYouTubePlayer({
 
         const duration = player.getDuration();
         const currentTime = player.getCurrentTime();
-        if (!Number.isFinite(duration) || duration < 18) return;
+        if (!Number.isFinite(currentTime)) return;
 
-        const remaining = duration - currentTime;
-        const triggerThreshold = crossfadeSecondsRef.current + 0.5;
-        const activeId = videoIdRef.current;
+        const trackStart = startSecondsRef.current;
+        const explicitEnd = endSecondsRef.current;
+
+        // Esperar a que YouTube complete el salto inicial hacia startSeconds antes de medir fin de pista
+        if (trackStart > 2 && currentTime < trackStart - 2) {
+          return;
+        }
+
+        const effectiveEnd =
+          explicitEnd !== null && explicitEnd > trackStart
+            ? Number.isFinite(duration) && duration > 0
+              ? Math.min(duration, explicitEnd)
+              : explicitEnd
+            : duration;
+
+        if (!Number.isFinite(effectiveEnd) || effectiveEnd <= trackStart + 5) {
+          return;
+        }
+
+        const segmentDuration = effectiveEnd - trackStart;
+        if (explicitEnd === null && segmentDuration < 18) return;
+
+        const remaining = effectiveEnd - currentTime;
+        const triggerThreshold = Math.min(
+          crossfadeSecondsRef.current + 0.5,
+          Math.max(1.5, segmentDuration * 0.25)
+        );
+        const activeKey = activeTrackKeyRef.current;
+
+        const shouldTrigger =
+          explicitEnd !== null
+            ? remaining <= triggerThreshold
+            : remaining > 0.2 && remaining <= triggerThreshold;
 
         if (
-          remaining > 0.2 &&
-          remaining <= triggerThreshold &&
-          activeId &&
-          naturalNextTriggeredForRef.current !== activeId
+          shouldTrigger &&
+          activeKey &&
+          naturalNextTriggeredForRef.current !== activeKey
         ) {
-          naturalNextTriggeredForRef.current = activeId;
+          naturalNextTriggeredForRef.current = activeKey;
           onRequestNaturalNextRef.current();
         }
       } catch {
