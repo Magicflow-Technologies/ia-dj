@@ -1343,6 +1343,43 @@ export function usePartyQueue() {
     });
   }, []);
 
+  const reEnableSong = useCallback((songId: string) => {
+    setState((prev) => {
+      const target = prev.catalog.find((s) => s.id === songId);
+      if (!target) return prev;
+      if (prev.currentSong?.id === songId) return prev;
+      if (!prev.playedIds.includes(songId)) return prev;
+
+      const nextPlayedIds = prev.playedIds.filter((id) => id !== songId);
+      const filledQueue = fillQueueToMinimum(
+        prev.catalog,
+        prev.currentSong,
+        prev.queue,
+        nextPlayedIds,
+        prev.failedIds,
+        prev.allowedGenres,
+        prev.targetEnergy,
+        [songId],
+        prev.aiPreferredGenres,
+        prev.genreTandaSize
+      );
+
+      const logUpdate = appendLogEntries(prev.logs, prev.logSeq, [
+        {
+          message: `Canción habilitada nuevamente para más adelante: ${target.title} — ${target.artist}`,
+          level: "success",
+        },
+      ]);
+
+      return {
+        ...prev,
+        playedIds: nextPlayedIds,
+        queue: filledQueue,
+        ...logUpdate,
+      };
+    });
+  }, []);
+
   const restoreDefaultCatalog = useCallback(() => {
     setState((prev) => {
       saveCatalogToStorage(BASE_SONGS_CATALOG);
@@ -2346,6 +2383,7 @@ export function usePartyQueue() {
     markFailedYoutubeIds,
     removeFailedSongs,
     queueSongNext,
+    reEnableSong,
     restoreDefaultCatalog,
     importCatalogJson,
     nextSong,

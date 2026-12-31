@@ -297,6 +297,7 @@ export default function HomePage() {
     markFailedYoutubeIds,
     removeFailedSongs,
     queueSongNext,
+    reEnableSong,
     restoreDefaultCatalog,
     importCatalogJson,
     nextSong,
@@ -4272,26 +4273,36 @@ export default function HomePage() {
                           </div>
 
                           <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => queueSongNext(song.id)}
-                              disabled={isCurrentlyPlaying || hasAlreadyPlayed}
-                              title={
-                                isCurrentlyPlaying
-                                  ? "Esta canción está sonando ahora"
-                                  : hasAlreadyPlayed
-                                  ? "Ya sonó en esta fiesta (regla sin repetición)"
-                                  : "Poner como siguiente en cola"
-                              }
-                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
-                                isCurrentlyPlaying || hasAlreadyPlayed
-                                  ? "cursor-not-allowed border-slate-800 bg-slate-950/60 text-slate-600"
-                                  : "border-slate-700 bg-slate-900 text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
-                              }`}
-                            >
-                              <Play className="h-3 w-3 fill-current" />
-                              <span>{hasAlreadyPlayed ? "Ya sonó" : "Siguiente"}</span>
-                            </button>
+                            {hasAlreadyPlayed ? (
+                              <button
+                                type="button"
+                                onClick={() => reEnableSong(song.id)}
+                                title="Quitar de 'Ya sonó' para que pueda volver a reproducirse más adelante"
+                                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/45 bg-sky-500/15 px-2.5 py-1.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                <span>Habilitar</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => queueSongNext(song.id)}
+                                disabled={isCurrentlyPlaying}
+                                title={
+                                  isCurrentlyPlaying
+                                    ? "Esta canción está sonando ahora"
+                                    : "Poner como siguiente en cola"
+                                }
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                                  isCurrentlyPlaying
+                                    ? "cursor-not-allowed border-slate-800 bg-slate-950/60 text-slate-600"
+                                    : "border-slate-700 bg-slate-900 text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                                }`}
+                              >
+                                <Play className="h-3 w-3 fill-current" />
+                                <span>Siguiente</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => startEditingSong(song)}
